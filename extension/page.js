@@ -155,6 +155,20 @@ async function fillProduct(name, sid, values, pastingCost) {
   return { saved: true, failed: [] };
 }
 
+// Presses the form's Save. The form swallows errors of its own save, so a new "modified" time is the proof.
+async function saveForm(name) {
+  const f = window.cur_frm, wait = ms => new Promise(r => setTimeout(r, ms));
+  if (!f || f.doctype !== 'Sales Quotation' || f.doc.name !== name) return { error: 'The page changed. Open the quotation again.' };
+  if (!['Pending', 'Layout Set', 'Sent to MIS', 'Sent to MIS for Revision'].includes(f.doc.status)) return { error: `Status is "${f.doc.status}", so nothing was saved.` };
+  const before = f.doc.modified, message = () => [...document.querySelectorAll('.modal.show')].map(m => m.innerText.replace(/\s+/g, ' ').trim()).filter(Boolean).join(' ').slice(0, 300);
+  let bad = '';
+  Promise.resolve(f.save()).catch(e => { bad = String(e?.message ?? e ?? 'unknown error'); });
+  for (let i = 0; i < 300 && window.cur_frm.doc.modified === before && !bad && !message(); i++) await wait(200); // up to a minute
+  for (let i = 0; i < 75 && window.frappe.request?.ajax_count > 0; i++) await wait(200);
+  if (window.cur_frm.doc.name !== name || window.cur_frm.doc.modified === before) return { error: `The form was not saved. ${message() || bad || 'It gave no answer.'}` };
+  return { saved: true };
+}
+
 const formState = () => ({ name: window.cur_frm?.doc?.name, dirty: !!window.cur_frm?.is_dirty?.() });
 
 // Runs in a small Google page (robots.txt), so the user's own Google login applies and the huge sheet need not be opened.
@@ -169,4 +183,4 @@ async function downloadSheet(path) {
   return { data: await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); }) };
 }
 
-if (typeof module !== 'undefined') module.exports = { readForm, fillForm, fillProduct, fillOther };
+if (typeof module !== 'undefined') module.exports = { saveForm, readForm, fillForm, fillProduct, fillOther };

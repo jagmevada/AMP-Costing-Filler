@@ -163,20 +163,22 @@ const PRODUCT = { ofs_mis_qty: 'MIS Qty', ofs_pasting_type: 'Pasting Type', ofs_
 let filled = false, checked = false, lastSaves = null, working = false, started = false;
 function steps() {
   const list = [];
-  const short = p => Object.entries(p.values).filter(([k]) => !plan.many || k !== 'ofs_unit_price_mis').map(([k, v]) => `${PRODUCT[k]} ${v}`).join(', ');
+  const short = p => Object.entries(p.values).filter(([k]) => k !== 'ofs_unit_price_mis').map(([k, v]) => `${PRODUCT[k]} ${v}`).join(', ');
   if (plan.products.length) list.push({ id: 'product', done: plan.products.every(p => p.done), text: plan.products.length === 1 ? `Product popup: ${short(plan.products[0])}.`
     : `${plan.products.length} product popups: ${plan.products.map(p => `${p.done ? '✓ ' : ''}${p.label.slice(0, 40)} (${short(p)})`).join('; ')}.` });
   if (plan.other.length) list.push({ id: 'other', done: false, text: `${plan.other.map(o => `${o.process} ₹${o.value} (now ₹${o.now})`).join(', ')}.` });
   list.push({ id: 'costing', done: filled, text: 'Costing values below.' });
-  list.push({ id: 'check', done: checked, text: 'You check and save the form. Its Total Cost must then match the sheet.' });
+  list.push({ id: 'check', done: checked, text: 'Save the form, if its total matches the sheet.' });
+  const prices = unitPrices(form), after = checked || skipped.includes('check');
+  list.push({ id: 'price', done: after && prices.length > 0 && prices.every(p => p.done), text: `Unit Price (MIS): copy the calculated Unit Price${after && prices.length ? ` (${prices.map(p => p.price).join(', ')})` : ''} in each product popup.` });
   return list;
 }
 const nextStep = () => steps().find(s => !s.done && !skipped.includes(s.id));
 function showSteps() {
   const next = nextStep();
   $('steps').replaceChildren(...steps().map(s => el('li', { className: s === next || s.id === next?.id ? 'now' : '', textContent: `${s.done ? '✓ ' : skipped.includes(s.id) ? 'Skipped: ' : ''}${s.text}` })));
-  $('fill').textContent = !next ? '✓ All steps are done' : next.id === 'check' ? 'Compare the saved total' : started ? 'Continue' : 'Fill everything';
-  $('skip').hidden = !next || !['product', 'other'].includes(next.id);
+  $('fill').textContent = !next ? '✓ All steps are done' : started ? 'Continue' : 'Fill everything';
+  $('skip').hidden = !next || !(['product', 'other'].includes(next.id) || (next.id === 'check' && !form.dirty && started)); // a saved total that differs can be accepted
 }
 $('skip').addEventListener('click', () => { const next = nextStep(); if (next && !working) { skipped.push(next.id); say(''); check(); } });
 
@@ -231,7 +233,7 @@ function check() {
   showSteps();
   const next = nextStep();
   $('fill').disabled = $('skip').disabled = working || !next || !FILLABLE.includes(form.status) || !($('mismatch').hidden || $('sure').checked);
-  if (next && next.id !== 'check' && errors.length) $('fill').disabled = true; // the yellow rows come first
+  if (next && !['check', 'price'].includes(next.id) && errors.length) $('fill').disabled = true; // the yellow rows come first
 }
 $('sure').addEventListener('change', check);
 
@@ -253,8 +255,7 @@ $('fill').addEventListener('click', guard(async () => {
   if (['product', 'other'].includes(next.id) && form.dirty && !confirmed) { confirmed = true; return say('The form has unsaved values, and filling reloads the form and loses them. Press the button again to go on.', 'bad'); }
   confirmed = false; working = started = true; check();
   try {
-    if (next.id === 'check') return await doCheck();
-    for (let s = next; s && s.id !== 'check'; s = nextStep()) if (!await ({ product: doProduct, other: doOther, costing: doCosting })[s.id]()) break;
+    for (let s = next; s; s = nextStep()) if (!await ({ product: doProduct, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
   } finally { working = false; check(); }
 }));
 
@@ -265,38 +266,67 @@ async function doCosting() {
   const pick = list => list.filter(keep).map(({ field, label, table, name, ...r }) => ({ field, label, table, name, value: value(r) }));
   say('Filling… please do not touch the form.');
   const { failed, saves } = await inPage(fillForm, [form.name, pick(plan.fields), pick(plan.rows)]);
-  form = await inPage(readForm); lastSaves = saves; filled = !failed.length;
+  await refresh(); lastSaves = saves; filled = !failed.length;
   totals();
-  const c = checkTotal(job, form), blocked = saves?.length ? ' A save was attempted during filling and was stopped.' : '';
-  if (failed.length) say(`Not saved. The form did not accept: ${failed.join('; ')}${blocked}`, 'bad');
-  else if (!c.ok) say(`Filled, not saved. The total does not match the sheet: see the checkpoint before you save.${blocked}`, 'bad');
-  else say(`Filled, not saved. The total matches the sheet. Check the form, then save it yourself.${blocked}`, 'warn');
-  if (filled) watchSave(job);
+  if (failed.length) say(`Not saved. The form did not accept: ${failed.join('; ')}${saves?.length ? ' A save was attempted during filling and was stopped.' : ''}`, 'bad');
   return filled;
 }
 
-// After the user saves, the form's own Total Cost is compared with the sheet.
-async function watchSave(mine) {
-  const name = form.name;
-  for (let i = 0; i < 600; i++) { // up to 20 minutes
-    await pause(2000);
-    if (job !== mine || form?.name !== name || checked) return;
-    const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
-    if (!out?.result || out.result.name !== name) return;
-    if (!out.result.dirty && !working) { working = true; try { await pause(1500); await doCheck(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); } return; }
-  }
+async function refresh() {
+  const now = await inPage(readForm);
+  if (now.name !== form.name) throw new Error('You switched to another quotation. Go back, or open it again.');
+  form = now;
 }
 
+// Saves the form, but only when the total matches the sheet. A form the user saved is only compared.
 async function doCheck() {
-  form = await inPage(readForm);
+  await refresh();
+  if (form.dirty) {
+    if (!checkTotal(job, form).ok) {
+      totals(); say('Filled, NOT saved. The total does not match the sheet: see the checkpoint. Correct the form and press Continue, or save it yourself.', 'bad');
+      watchSave(job); return false;
+    }
+    say('The total matches the sheet. Saving the form…');
+    await inPage(saveForm, [form.name]); await pause(1500); await refresh();
+  }
   totals();
-  if (form.dirty) return say('Save the form first. Its Total Cost is calculated when it is saved.', 'bad');
-  const c = checkTotal(job, form);
-  checked = c.ok;
-  if (c.ok && plan.many) { plan = Object.assign(plan, { manual: buildPlan(job, form).manual }); totals(); say('Saved, and Total Cost matches the sheet. Now enter Unit Price (MIS) for each product: the calculated prices are listed above.', 'warn'); }
-  else if (c.ok && c.misOk) say('Saved, and the total matches the sheet.');
-  else if (c.ok) say(`Saved, and Total Cost matches. But Total Cost (MIS) is ₹${c.misForm.toLocaleString('en-IN')}, sheet says ₹${c.mis.toLocaleString('en-IN')}: check Unit Price (MIS).`, 'bad');
-  else say('Saved, but the total does not match the sheet. See the checkpoint.', 'bad');
+  checked = !form.dirty && checkTotal(job, form).ok;
+  if (!checked) say(form.dirty ? 'The form still has unsaved values after saving. Check it, save it yourself and press Continue.'
+    : 'The form is saved, but its total does not match the sheet: see the checkpoint. If the difference is right, press Skip this step and then Continue.', 'bad');
+  return checked;
+}
+
+// Copies each product's calculated Unit Price to Unit Price (MIS), so that Total Cost (MIS) equals Total Cost.
+async function doPrice() {
+  const tries = {}, rs = n => `₹${n.toLocaleString('en-IN')}`;
+  await refresh();
+  if (form.dirty) { say('The form has unsaved values. Save it, then press Continue.', 'bad'); return false; }
+  if (!unitPrices(form).length) { say('The product rows are not visible, so Unit Price (MIS) was not filled. Scroll to the product table and press Continue.', 'bad'); return false; }
+  for (let p; (p = unitPrices(form).find(x => !x.done));) {
+    if (!p.price) { say(`${p.sid} ${p.label} has no calculated Unit Price, so Unit Price (MIS) was not filled.`, 'bad'); return false; }
+    if ((tries[p.sid] = (tries[p.sid] ?? 0) + 1) > 2) { say(`${p.sid} ${p.label} did not keep Unit Price (MIS) ${p.price}. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
+    say(`Copying Unit Price ${p.price} to Unit Price (MIS): ${p.label}…`);
+    const { saved, failed } = await inPage(fillProduct, [form.name, p.sid, { ofs_unit_price_mis: p.price }, 0]);
+    if (!saved) { say(`The popup of ${p.sid} ${p.label} was not saved: ${failed.join('; ')}. Correct it and press the popup's Save yourself, then press Continue.`, 'bad'); return false; }
+    await pause(2000); await refresh();
+  }
+  totals();
+  const c = checkTotal(job, form), quoted = Math.abs(c.mis - c.misForm) > 10 ? ` The sheet quoted ${job.quoted} × ${job.qty} = ${rs(c.mis)}.` : '';
+  say(c.misOk ? `All saved. Total Cost ${rs(c.form)} and Total Cost (MIS) ${rs(c.misForm)} match.${quoted}` : `Saved, but Total Cost (MIS) is ${rs(c.misForm)} and Total Cost is ${rs(c.form)}. Check Unit Price (MIS) of each product.`, c.misOk ? 'match' : 'bad');
+  return c.misOk;
+}
+
+// When the total did not match and the user saves the form, the remaining steps go on by themselves.
+let watching = 0;
+async function watchSave(mine) {
+  const name = form.name, id = ++watching;
+  for (let i = 0; i < 600; i++) { // up to 20 minutes
+    await pause(2000);
+    if (id !== watching || job !== mine || form?.name !== name || checked) return;
+    const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
+    if (!out?.result || out.result.name !== name) return;
+    if (!out.result.dirty && !working) { working = true; try { await pause(1500); if (await doCheck()) await doPrice(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); } return; }
+  }
 }
 
 // Saved to the Downloads folder only; nothing is sent anywhere.

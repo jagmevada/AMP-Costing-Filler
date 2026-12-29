@@ -563,11 +563,11 @@ function buildPlan(job, form) {
     add('ofs_die_cost', 'Die Cost', round(job.die)); // the form does not calculate it while filling
   }
   if (job.block) {
-    // 2000 + 5000 on a foil job is emboss + foil block
+    // 5000 + 2000 on a foil job is foil block + emboss
     const parts = addends(open(parseFormula(job.f.block))), foil = is.foil || job.foil > 0, both = foil && parts.length === 2, onlyFoil = foil && !both && !is.emboss;
     const material = /ALLOY/i.test(job.processes) ? 'Alloy' : /COPPER/i.test(job.processes) ? 'Copper' : /BRASS/i.test(job.processes) ? 'Brass' : /3D/i.test(job.processes) ? '3D Block' : '';
-    const [emboss, block] = both ? [parts[0].v, parts[1].v] : onlyFoil ? [0, job.block] : [job.block, 0];
-    add('ofs_block_required', 'Block Required ?', both ? 'Foil & Emboss' : onlyFoil ? 'Foil' : 'Emboss', foil ? `split of ₹${job.block}: please check` : '');
+    const [emboss, block] = both ? [parts[1].v, parts[0].v] : onlyFoil ? [0, job.block] : [job.block, 0];
+    add('ofs_block_required', 'Block Required ?', both ? 'Foil & Emboss' : onlyFoil ? 'Foil' : 'Emboss', both ? `${job.f.block} is foil block + emboss` : foil ? `split of ₹${job.block}: please check` : '');
     if (!onlyFoil) add('ofs_type_of_emboss_material', 'Type of Emboss Material', /RUBBER/i.test(job.processes) ? 'Rubber' : 'Magnesium', /RUBBER/i.test(job.processes) && /MEG|MAGN/i.test(job.processes) ? 'the sheet names Rubber and Magnesium: please check' : /RUBBER|MEG|MAGN/i.test(job.processes) ? 'from the sheet' : 'not in the sheet: please check');
     add('ofs_emboss_cost', 'Emboss Cost', emboss);
     if (foil) {
@@ -605,11 +605,11 @@ function buildPlan(job, form) {
   // The product popup. Total Pasting Cost and Total Price are calculated there.
   const typeNow = form.product?.values?.ofs_pasting_type || '', type = typeNow || (job.pasting ? pastingFromProduct(form.product?.values?.ofs_process_csv, form.product?.types) || validType(pastingType(job.processes), form.product?.types) : ''); // an existing type is kept
   if (job.pasting && !type && (form.product?.count ?? 1) === 1) warnings.push('Pasting Type is blank and not clear in the sheet. Choose it in the product popup.');
-  const product = { ofs_mis_qty: job.qty, ...(type && { ofs_pasting_type: type }), ...(job.pasting && job.qty && { ofs_pasting_price: round(job.pasting / job.qty, 4) }), ofs_unit_price_mis: job.quoted };
+  const product = { ofs_mis_qty: job.qty, ...(type && { ofs_pasting_type: type }), ...(job.pasting && job.qty && { ofs_pasting_price: round(job.pasting / job.qty, 4) }), ...(form.product?.values && { ofs_unit_price_mis: num(form.product.values.ofs_unit_price_mis) }) };
   if (job.ups && form.product?.values && !num(form.product.values.ofs_no_of_ups)) product.ofs_no_of_ups = job.ups;
   const many = (form.product?.count ?? 1) > 1, inRow = form.product?.values, productDone = !!inRow && Object.entries(product).every(([k, x]) => (typeof x === 'string' ? inRow[k] === x : near(num(inRow[k]), x, 0.0005))) && (!job.pasting || near(num(inRow.ofs_total_pasting_cost), job.pasting));
-  // One popup per product row. Unit Price (MIS) of a mixed sheet is a decision per product, so it is left to the user. It is written back
-  // unchanged, because the popup would otherwise put in a price calculated before the costing is complete.
+  // One popup per product row. Unit Price (MIS) is written back unchanged here, because the popup would otherwise put in a price calculated
+  // before the costing is complete. It is filled at the end, see unitPrices.
   const kept = (row, values, cost) => !!row && Object.entries(values).every(([k, x]) => (typeof x === 'string' ? row[k] === x : near(num(row[k]), x, 0.0005))) && (!cost || near(num(row.ofs_total_pasting_cost), cost));
   let products = many ? [] : [{ sid: form.product?.name ?? '', label: job.product, values: product, cost: job.pasting, done: productDone }];
   if (many) {
@@ -618,8 +618,6 @@ function buildPlan(job, form) {
     if (clear) products = list.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(job.pasting && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }; return { sid: x.name, label: x.product, values, cost: cost(x), done: kept(form.product.rows[i], values, cost(x)) }; });
     else manual.push(`This sheet has ${form.product.count} products and their pasting is not clear from "${job.f.pasting || job.pasting}". Enter it in each product row and save the popup, before you press the button.`,
       ...list.map(x => `${x.name} ${x.product}: MIS Qty ${x.qty}, Pasting Type ${x.type || '(choose)'}, Pasting Price ${x.price ?? '(choose)'}.`), `Pasting must add up to ₹${job.pasting}.`);
-    // The form's own prices are only right once its saved total matches the sheet.
-    manual.push(`After saving the form, enter Unit Price (MIS) for each product. The sheet has ${job.quoted} for ${job.qty}, together ₹${round(job.quoted * job.qty)}.${near(num(v.ofs_total_cost), job.total) && form.product.rows?.some(r => num(r.ofs_unit_price)) ? ` Calculated now: ${form.product.rows.map(r => `${r.ofs_product_name} ${round(num(r.ofs_unit_price), 3)}`).join(', ')}.` : ''}`);
   }
   return { gsmFar, asked, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
 }
@@ -680,16 +678,22 @@ function compareTotals(job, form) {
 
 // The checkpoint: does the form's total equal the sheet's? The form calculates its Total Cost only when it is saved, so before
 // that the parts are added up here. Differences up to 1 rupee are rounding.
+// After the form is saved, each product has its calculated Unit Price. The same number goes into Unit Price (MIS).
+function unitPrices(form) {
+  return (form.product?.rows ?? []).map(r => ({ sid: r.name, label: r.ofs_product_name, price: num(r.ofs_unit_price), done: num(r.ofs_unit_price) > 0 && near(num(r.ofs_unit_price_mis), num(r.ofs_unit_price), 0.0004) }));
+}
+
 function checkTotal(job, form) {
   const rows = compareTotals(job, form), parts = rows.slice(0, -1), saved = !form.dirty;
   const onForm = round(saved ? num(form.values.ofs_total_cost) : parts.reduce((t, r) => t + r.form, 0)), sheet = round(job.total), diff = round(onForm - sheet);
   const mis = round(job.quoted * job.qty), misForm = num(form.values.ofs_total_cost_mis);
+  const pieces = (form.product?.rows ?? []).reduce((t, r) => t + num(r.ofs_mis_qty), 0) || job.qty; // unit prices are rounded to 0.001
   // After a save the total can still hold an old amount of a row that has changed since; the next save would then change it.
   const sum = round(parts.reduce((t, r) => t + r.form, 0)), stale = saved && !!(form.product?.values || form.product?.rows?.length) && near(onForm, sheet) && !near(sum, sheet);
-  return { saved, sheet, form: onForm, diff, sum, stale, ok: near(onForm, sheet) && !stale, wrong: parts.filter(r => !r.ok).map(r => ({ label: r.label, diff: round(r.form - r.sheet) })), mis, misForm, misOk: near(misForm, mis) };
+  return { saved, sheet, form: onForm, diff, sum, stale, ok: near(onForm, sheet) && !stale, wrong: parts.filter(r => !r.ok).map(r => ({ label: r.label, diff: round(r.form - r.sheet) })), mis, misForm, misOk: near(misForm, onForm, 1 + pieces * 0.0005) };
 }
 
 const sameValue = (a, b) => (String(a ?? '').trim() === String(b ?? '').trim())
   || (num(a) === num(b) && !/[a-z]/i.test(`${a ?? ''}${b ?? ''}`));
 
-if (typeof module !== 'undefined') module.exports = { validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue };
+if (typeof module !== 'undefined') module.exports = { unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue };

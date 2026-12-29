@@ -19,7 +19,7 @@ If your folder came without update.bat, open [update.bat](update.bat), press **D
 ## Use
 1. Type the quotation number and press **Open form**.
 2. Check the list. Yellow rows need your input.
-3. Press **Fill everything**. Product popups and Other Process amounts are saved on the way.
-4. When the panel shows "Total matches", check the form and save it yourself.
+3. Press **Fill everything**. It fills the product popups, Other Process and the costing. If the total matches the sheet it saves the form and copies each Unit Price to Unit Price (MIS).
+4. Wait for "All saved", then check the form.
 
-If something is wrong, do not save the form. Press **Save debug report** and send the file from Downloads privately. It holds customer prices, so never post it here.
+If the total does not match, the form is not saved and the panel shows what differs. If something is wrong, press **Save debug report** and send the file from Downloads privately. It holds customer prices, so never post it here.
