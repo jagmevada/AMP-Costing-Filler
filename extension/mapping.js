@@ -12,6 +12,29 @@ const num = s => { const n = parseFloat(String(s ?? '').replace(/[₹,\s]/g, '')
 const round = (n, d = 2) => Number(n.toFixed(d));
 const near = (a, b, tol = 1) => Math.abs(a - b) <= tol;
 
+// Processes is typed by hand. A word that is one letter off (wrong, missing, extra or swapped) from exactly one of these is read as that
+// word. The real words that come close are listed too, so that they stay as they are.
+const TERMS = ['EMBOSS', 'EMBOSSED', 'EMBOSSING', 'FOIL', 'STAMPING', 'ALLOY', 'COPPER', 'BRASS', 'RUBBER', 'MAGNESIUM', 'PUNCHING', 'PANTONE', 'CMYK', 'BLACK', 'SINGLE', 'COLOUR', 'FRONT',
+  'PASTING', 'MANUAL', 'UNIVERSAL', 'BOTTOM', 'CRASH', 'TWICE', 'THRICE', 'WINDOW', 'LAMINATION', 'COATING', 'DRIPOFF', 'GLOSS', 'SILVER', 'FOLDING', 'CUTTING', 'VARIANT'];
+const REAL = ['BLOCK', 'BLOCKS', 'CMYKW', 'COLOR', 'COLOURS', 'FOILS', 'FOILER', 'VARIANTS', 'BACK', 'LOCK', 'PACKING', 'TAPING', 'TAPPING', 'PATCHING', 'CORNER', 'HOLDING', 'PUTTING', 'PRICE', 'PRINT', 'CLASS', 'GRASS', 'GLASS'];
+const SHORT = { SUDE: 'SIDE', SIED: 'SIDE', SOPT: 'SPOT', SPOY: 'SPOT', NATT: 'MATT', MAAT: 'MATT', LAIMI: 'LAMI', KAMI: 'LAMI', CYMK: 'CMYK' }; // too short to guess: only mistakes seen in the sheet
+function oneOff(a, b) {
+  if (a.length > b.length) [a, b] = [b, a];
+  let i = 0; while (i < a.length && a[i] === b[i]) i++;
+  if (a.length < b.length) return b.length === a.length + 1 && a.slice(i) === b.slice(i + 1);
+  return a.slice(i + 1) === b.slice(i + 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+}
+function fixSpelling(raw) {
+  const fixed = [], text = raw.replace(/CM\/YK/gi, 'CMYK').replace(/[A-Z]{4,}/gi, word => {
+    const w = word.toUpperCase();
+    if (TERMS.includes(w) || REAL.includes(w)) return word;
+    const close = /^EM[BO]{2,4}[SA]{1,3}$/.test(w) ? ['EMBOSS'] : SHORT[w] ? [SHORT[w]] : TERMS.filter(t => oneOff(w, t)); // EMOBOSS, EMBOSAS
+    if (close.length !== 1) return word;
+    fixed.push(`${word} as ${close[0]}`); return close[0];
+  });
+  return { text, fixed };
+}
+
 // Text copied from Excel or Google Sheets: tab separated, cells with line breaks are "quoted".
 function parseTSV(text) {
   const rows = [[]]; let cell = '', quoted = false;
@@ -234,6 +257,7 @@ function readJobs({ values: rows, formulas = [], links = [] }) {
   for (let col = labelCol + 1; col < head.length; col++) {
     if (!String(head[col] ?? '').trim()) continue;
     const get = label => String(rows[row(label)]?.[col] ?? '').trim();
+    const spelling = fixSpelling(get('Processes'));
     const formula = label => formulas[row(label)]?.[col] ?? '';
     // "22. X 32 - 9 + 3 UPS ___ 7500 + 500 SHEETS", also with * for X, or without wastage
     const ups = get('Sheet & UPS'), cut = SIZE.exec(ups), qty = /(\d+)\s*(?:\+\s*(\d+)\s*)?\.?\s*sheets?\b/i.exec(ups);
@@ -257,7 +281,7 @@ function readJobs({ values: rows, formulas = [], links = [] }) {
       spot: num(get('Spot UV / Scodix')), block: num(get('Emboss / Block')), punching: num(get('Punching\\Folding')),
       die: num(get('Die')), pasting: num(get('Pasting')), pf: num(get('P&F')), other1: num(get('Other Charges ( 1 )')),
       other2: num(get('Other Charges ( 2 )')), total: num(get('Total Prices')), qty: num(get('Product Quantity')),
-      quoted: num(get('Quoted Rate')), processes: get('Processes').replace(/CYMK|CM\/YK/gi, 'CMYK').replace(/PENTONE/gi, 'PANTONE'), // common misspellings
+      quoted: num(get('Quoted Rate')), processes: spelling.text, spelled: spelling.fixed,
      
       f: { plate: formula('Plate Charge'), pulling: formula('Printing Pulling'), lami: formula('Prices of Lami.Per Sq. Inch'),
         punching: formula('Punching\\Folding'), die: formula('Die'), block: formula('Emboss / Block'), pasting: formula('Pasting') },
@@ -472,6 +496,7 @@ function buildPlan(job, form) {
     if (job.actual + job.wastage !== job.sheets) warnings.push(`"Sheet & UPS" gives ${job.actual + job.wastage} sheets but "No. Of Sheet" is ${job.sheets}.`);
   }
   add('ofs_paper_price_per_kg', 'Paper Price / Kg', job.paperRate);
+  if (job.spelled?.length) warnings.push(`Spelling in Processes: read ${job.spelled.join(', ')}.`);
   const textGsm = num(/(\d+)\s*GSM/i.exec(job.processes)?.[1]);
   if (textGsm && textGsm !== job.gsm) warnings.push(`GSM row says ${job.gsm} but "Processes" says ${textGsm}. Using ${job.gsm}.`);
 
@@ -563,14 +588,16 @@ function buildPlan(job, form) {
     add('ofs_die_cost', 'Die Cost', round(job.die)); // the form does not calculate it while filling
   }
   if (job.block) {
-    // 5000 + 2000 on a foil job is foil block + emboss
-    const parts = addends(open(parseFormula(job.f.block))), foil = is.foil || job.foil > 0, both = foil && parts.length === 2, onlyFoil = foil && !both && !is.emboss;
+    // 5000 + 2000 on a foil job is foil block + emboss. A single price is emboss when Processes mentions it, otherwise foil block, and the
+    // user is told. "SPOT UV - EMBOSS" is a coating, so beside foil it does not count.
+    const parts = addends(open(parseFormula(job.f.block))), foil = is.foil || job.foil > 0, both = foil && parts.length === 2, onlyFoil = !both && !is.emboss && (foil || !/EMBOSS/i.test(job.processes));
+    if (onlyFoil) warnings.push(`Emboss/Block has one price, ₹${round(job.block)}, and Processes does not mention Emboss, so it is put in Foil Block Cost. Please check.`);
     const material = /ALLOY/i.test(job.processes) ? 'Alloy' : /COPPER/i.test(job.processes) ? 'Copper' : /BRASS/i.test(job.processes) ? 'Brass' : /3D/i.test(job.processes) ? '3D Block' : '';
     const [emboss, block] = both ? [parts[1].v, parts[0].v] : onlyFoil ? [0, job.block] : [job.block, 0];
-    add('ofs_block_required', 'Block Required ?', both ? 'Foil & Emboss' : onlyFoil ? 'Foil' : 'Emboss', both ? `${job.f.block} is foil block + emboss` : foil ? `split of ₹${job.block}: please check` : '');
+    add('ofs_block_required', 'Block Required ?', both ? 'Foil & Emboss' : onlyFoil ? 'Foil' : 'Emboss', both ? `${job.f.block} is foil block + emboss` : onlyFoil ? 'Processes does not mention Emboss: please check' : foil ? 'Processes mentions Emboss and foil, with one price: please check' : '');
     if (!onlyFoil) add('ofs_type_of_emboss_material', 'Type of Emboss Material', /RUBBER/i.test(job.processes) ? 'Rubber' : 'Magnesium', /RUBBER/i.test(job.processes) && /MEG|MAGN/i.test(job.processes) ? 'the sheet names Rubber and Magnesium: please check' : /RUBBER|MEG|MAGN/i.test(job.processes) ? 'from the sheet' : 'not in the sheet: please check');
     add('ofs_emboss_cost', 'Emboss Cost', emboss);
-    if (foil) {
+    if (foil || onlyFoil) {
       add('ofs_type_of_foil_material', 'Type of Foil Block Material', material || v.ofs_type_of_foil_material || '', material ? 'from the sheet' : 'Copper, Alloy, Brass, 3D Block or Magnesium', block > 0);
       add('ofs_foil_block_cost', 'Foil Block Cost', block);
     }
