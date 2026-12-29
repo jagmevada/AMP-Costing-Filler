@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AMP Costing Filler",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "Fills the MIS costing of an Offset Sales Quotation from the BSS costing sheet. Never saves.",
   "minimum_chrome_version": "123",
   "permissions": ["sidePanel", "scripting", "storage"],

@@ -284,7 +284,7 @@ function readJobs({ values: rows, formulas = [], links = [] }) {
       quoted: num(get('Quoted Rate')), processes: spelling.text, spelled: spelling.fixed,
      
       f: { plate: formula('Plate Charge'), pulling: formula('Printing Pulling'), lami: formula('Prices of Lami.Per Sq. Inch'),
-        punching: formula('Punching\\Folding'), die: formula('Die'), block: formula('Emboss / Block'), pasting: formula('Pasting') },
+        punching: formula('Punching\\Folding'), die: formula('Die'), block: formula('Emboss / Block'), spot: formula('Spot UV / Scodix'), pasting: formula('Pasting') },
     });
   }
   return jobs;
@@ -619,15 +619,35 @@ function buildPlan(job, form) {
     note: wanted?.[i] == null ? `part of ${job.f.lami || job.lamiRate}${r.min ? `, minimum ${r.min}` : ''}` : fitted && fitted[i] !== round(wanted[i], 3) ? `sheet ${wanted[i]}, changed to respect the form's minimum rates: please check` : how }));
   if (job.lamiTotal && !form.surface.length && !uvInLami) warnings.push(`Sheet has ₹${job.lamiTotal} lamination but the form has no Surface Finish rows.`);
   // Other Process rows also come from the inquiry. They are filled in a step of their own, because the form saves them at once.
-  const other = [];
-  for (const [amount, re, label] of [[job.foil, /foil/i, 'Foil Stamping'], [job.spot, /spot|scodix/i, 'Spot UV / Scodix'], [punching ? 0 : job.punching, /fold|cutting/i, 'Folding / Cutting']]) {
-    if (!amount) continue;
-    const r = form.other.filter(r => re.test(r.process));
-    if (!r.length) warnings.push(`Sheet has ₹${amount} ${label} but the form has no matching Other Process row.`);
-    else if (near(r.reduce((t, x) => t + num(x.cost), 0), amount)) continue;
-    else if (r.length === 1) other.push({ name: r[0].name, process: r[0].process, now: num(r[0].cost), value: amount });
-    else warnings.push(`${label} ₹${amount}: the form has ${r.length} rows for it (${r.map(x => x.process).join(', ')}). Type it in the right one yourself before filling.`);
+  const other = [], rowsOf = re => form.other.filter(r => re.test(r.process)), sumOf = rows => rows.reduce((t, x) => t + num(x.cost), 0);
+  const place = (rows, amount, label) => {
+    if (!amount) return;
+    if (!rows.length) warnings.push(`Sheet has ₹${amount} ${label} but the form has no matching Other Process row.`);
+    else if (near(sumOf(rows), amount)) return;
+    else if (rows.length === 1) other.push({ name: rows[0].name, process: rows[0].process, now: num(rows[0].cost), value: amount });
+    else warnings.push(`${label} ₹${amount}: the form has ${rows.length} rows for it (${rows.map(x => x.process).join(', ')}). Type it in the right one yourself before filling.`);
+  };
+  // UV Foiler is the Scodix machine: it belongs to the sheet's "Spot UV / Scodix" row and is not foil stamping. Checked on 45 finished jobs:
+  // without a Foil Stamping row, staff put the sheet's foil amount in UV Foiler too.
+  const foilRows = rowsOf(/foil(?!er)/i), scodix = rowsOf(/foiler|scodix/i), spots = rowsOf(/spot/i), uvLabel = 'Spot UV / Scodix';
+  const settled = near(sumOf([...foilRows, ...scodix, ...spots]), job.foil + job.spot); // also when the user divided the amounts
+  const foilInScodix = job.foil > 0 && !foilRows.length && scodix.length > 0;
+  if (scodix.length && spots.length && foilInScodix) warnings.push(`The form has both Spot UV and UV Foiler (Scodix), and no Foil Stamping. As staff usually do, foil ₹${round(job.foil)} goes in UV Foiler and ${uvLabel} ₹${round(job.spot)} in Spot UV. Please check.`);
+  else if (scodix.length && spots.length && job.spot) warnings.push(`The form has both Spot UV and UV Foiler (Scodix), but the sheet has one amount for them: ₹${round(job.spot)}${job.f.spot ? ` = ${job.f.spot}` : ''}. ${settled ? 'The amounts on the form add up; please check them.' : 'Type each part in its own row before filling.'}`);
+  else if (foilInScodix) warnings.push(`The form has no Foil Stamping row, so foil ₹${round(job.foil)}${job.spot ? ` and ${uvLabel} ₹${round(job.spot)} go together` : ' goes'} in UV Foiler (Scodix). Please check.`);
+  if (!settled) {
+    if (foilInScodix && !spots.length) place(scodix, job.foil + job.spot, `Foil + ${uvLabel}`);
+    else {
+      place(foilInScodix ? scodix : foilRows, job.foil, 'Foil Stamping');
+      if (!(scodix.length && spots.length) || foilInScodix) place(scodix.length && !foilInScodix ? scodix : spots, job.spot, uvLabel);
+    }
   }
+  for (const r of form.product?.rows ?? [form.product?.values]) {
+    const list = String(r?.ofs_process_csv ?? '').split(',').map(x => x.trim());
+    if (list.some(x => /^foil stamping$/i.test(x)) && list.some(x => /^foil stamping with emboss$/i.test(x)))
+      warnings.push(`The sales inquiry of ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss". Check with sales which one is right.`);
+  }
+  if (!punching) place(rowsOf(/fold|cutting/i), job.punching, 'Folding / Cutting');
   if (job.coating) warnings.push(`Coating/Drip-off ₹${job.coating} was not in any sample, so it is not filled.`);
   // The product popup. Total Pasting Cost and Total Price are calculated there.
   const typeNow = form.product?.values?.ofs_pasting_type || '', type = typeNow || (job.pasting ? pastingFromProduct(form.product?.values?.ofs_process_csv, form.product?.types) || validType(pastingType(job.processes), form.product?.types) : ''); // an existing type is kept
