@@ -645,7 +645,7 @@ function buildPlan(job, form) {
   for (const r of form.product?.rows ?? [form.product?.values]) {
     const list = String(r?.ofs_process_csv ?? '').split(',').map(x => x.trim());
     if (list.some(x => /^foil stamping$/i.test(x)) && list.some(x => /^foil stamping with emboss$/i.test(x)))
-      warnings.push(`Note: ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss" in the sales inquiry.`);
+      warnings.push(`The sales inquiry of ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss". Check with sales which one is right.`);
   }
   if (!punching) place(rowsOf(/fold|cutting/i), job.punching, 'Folding / Cutting');
   if (job.coating) warnings.push(`Coating/Drip-off ₹${job.coating} was not in any sample, so it is not filled.`);
