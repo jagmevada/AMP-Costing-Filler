@@ -1,0 +1,2 @@
+# Windows needs CRLF in .bat files
+*.bat -text
