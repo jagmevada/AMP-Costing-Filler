@@ -9,7 +9,7 @@
   textarea, select, input[type=search], .line input { width: 100%; box-sizing: border-box; font: inherit; } textarea { height: 56px; }
   button { font: inherit; padding: 6px 12px; margin: 8px 6px 0 0; }
   .line { display: flex; gap: 6px; } .line input { flex: 1; min-width: 0; } .line button { margin: 0; white-space: nowrap; } details { margin: 8px 0; } #choices button { display: block; width: 100%; text-align: left; }
-  #steps { padding-left: 20px; } #steps li { margin: 4px 0; } #steps li.now { font-weight: 600; } #fill, #open { font-weight: 600; }
+  #steps { padding-left: 20px; } #steps li { margin: 4px 0; } #steps li.now { font-weight: 600; } #fill, #open { font-weight: 600; } #fill.again { background: #f59e0b; color: #000; border: 2px solid #b45309; border-radius: 4px; }
   table { width: 100%; border-collapse: collapse; } td, th { border-bottom: 1px solid var(--line); padding: 4px; text-align: left; vertical-align: top; }
   td input[type=text] { width: 100%; box-sizing: border-box; font: inherit; } td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
   small { opacity: .75; display: block; } tr.ask { background: var(--warn); } tr.diff { background: var(--bad); } tr.known { background: var(--warn); }
@@ -40,6 +40,7 @@
   <div id="notes"></div>
   <div id="manual"></div>
   <ol id="steps"></ol>
+  <div id="unsaved" role="status"></div>
   <button id="fill">Fill</button> <button id="skip">Skip this step</button>
   <div id="checkpoint" role="status"></div>
   <div id="errors" role="alert"></div>

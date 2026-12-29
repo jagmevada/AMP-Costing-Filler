@@ -447,6 +447,54 @@ function splitProducts(job, rows, options) {
 }
 
 // The form's Pasting Type for the sheet's wording; empty when it is missing or more than one fits.
+// The sales person picks the processes of each product (SID row) from a list; the sheet's Processes is a shortened copy typed by hand.
+const sidProcesses = form => (form.product?.rows ?? [form.product?.values]).flatMap(r => String(r?.ofs_process_csv ?? '').split(',')).map(x => x.trim()).filter(Boolean);
+
+// [name, in the SID list, in a part of the typed text, but not when the part also has this]. Tuned on 620 finished jobs.
+const SAME = [
+  ['Printing CMYK', /^printing cmyk$/i, /CMYK/, /\bUV\s*\(?\s*CMYK|CMYK\s*W/], ['UV CMYKW', /^uv cmykw$/i, /\bUV\s*\(?\s*CMYK|CMYK\s*W/],
+  ['Pantone', /^(printing|uv) pantone$/i, /\d\s*(?:UV\s*)?P\b|PANTONE|\d\s*COLOU?R|\b(?:RED|BLUE|GREEN|NEON|MET+AL+IC)\b/, /LAMI|FOIL|SINGLE\s*COLOU?R|BLACK/],
+  ['Single Color', /^printing single color/i, /BLACK|\bK\b|SINGLE\s*COLOU?R|\b(?:RED|BLUE|CYAN|GREEN)\b|UV\s*K/, /KRAFT|LAMI|FOIL/],
+  ['Matt Lamination', /^(normal|thermal) matt lamination$/i, /MATT\s*LAMI/], ['Gloss Lamination', /^(normal|thermal) gloss lamination$/i, /GLOSS\s*LAMI/], ['Velvet Lamination', /^velvet/i, /VELVET/],
+  ['Silver Film Lamination', /^silver film/i, /SILVER\s*FILM|SILVER\s*(?:MET\w*\s*)?LAMI|\bMET\w*\s*(?:PET\s*)?LAMI|MET\s*PET/], ['Dripoff', /^dripoff$/i, /DRIP/], ['UV Gloss', /^uv gloss$/i, /UV\s*GLOSS/],
+  ['Only Matt', /^only matt$/i, /(?:ONLY|UV)\s*MATT|MATT\s*COAT/, /GLOSS|AQ/], ['Matt Gloss', /^matt gloss$/i, /MATT\s*-?\s*GLOSS/], ['Aqueous Coating', /^aqueous/i, /\bAQ[A-Z]*|VARNISH/],
+  ['Spot UV - Normal', /^spot uv - normal$/i, /SPOT\s*UV/, /EMBOSS/], ['Spot UV - Emboss', /^spot uv - emboss$/i, /SPOT\s*UV.*EMBOSS/], ['Cold Seal', /^cold seal$/i, /COLD\s*SEAL/],
+  ['Foil Stamping', /^foil stamping/i, /FOIL/, /FOILER|FOIL\s*BLOCK/], ['UV Foiler', /^uv foiler$/i, /FOILER|SCODIX/], ['Emboss', /^(emboss|deboss\w*|.* with emboss)$/i, /EMBOSS|DEB+OS/, /SPOT/],
+  ['Punching', /punching/i, /PUNCH/], ['Folding', /^folding$/i, /\bFOLD/], ['Window Pasting', /^window/i, /WINDOW/], ['Two-Way Tape', /two-way/i, /TAPE|2\s*WAY|TWO\s*-?\s*WAY/],
+  ['Bottom Lock', /bottom lock/i, /\bBLP?\b|BOTTOM/], ['Autolock / Crash Lock', /autolock|crash/i, /\bALP?\b|AUTO\s*LOCK|CRASH/],
+];
+function compareProcesses(text, sid) {
+  const parts = text.toUpperCase().replace(/\((?=[^)]*\+)|\)/g, ' ').split('+'), onlySid = [], onlySheet = [];
+  const uv = parts.some(p => /\bUV\s*(?:\(?\s*(?:CMYK|K)|\d|PANTONE)|\d\s*UV\s*(?:P|SINGLE)/.test(p)); // printed with UV on silver film: staff do not type the film
+  if (sid.length && text.trim()) for (const [name, inSid, inText, not] of SAME) {
+    const a = sid.some(x => inSid.test(x)), b = parts.some(p => inText.test(p) && !not?.test(p));
+    if (a && !b && !(uv && name === 'Silver Film Lamination')) onlySid.push(name); else if (b && !a) onlySheet.push(name);
+  }
+  return { onlySid, onlySheet };
+}
+
+const blockRequired = (emboss, foil) => (num(emboss) && num(foil) ? 'Foil & Emboss' : num(foil) ? 'Foil' : num(emboss) ? 'Emboss' : '');
+// Emboss / Block has one or two prices. The SID list decides which cost they are; checked on 3559 quotations.
+function splitBlock(job, sid) {
+  const parts = addends(open(parseFormula(job.f.block))), two = parts.length === 2, all = job.block, rs = n => `₹${round(n)}`, has = re => sid.some(x => re.test(x));
+  const [a, b] = two ? [parts[0].v, parts[1].v] : [], inFoil = extra => ({ emboss: 0, foil: all, ...extra }), pair = extra => ({ emboss: b, foil: a, note: `${job.f.block} is foil block + emboss`, ...extra });
+  if (sid.length) {
+    const foil = has(/^foil stamping$/i), foilEmboss = has(/^foil stamping with emboss$/i), emboss = has(/^(emboss|deboss\w*|auto punching with emboss)$/i);
+    if (!foil && !foilEmboss && !emboss) return { ask: true, note: 'your choice: no emboss or foil in the SID list', warn: `Emboss/Block ${rs(all)}: the SID process list has no emboss and no foil. Type the amount in Emboss Cost or Foil Block Cost below, then Fill everything can go on.` };
+    if (foilEmboss && !emboss) return inFoil({ note: 'Foil Stamping with Emboss: all in foil block' });
+    const mixed = foilEmboss ? 'The SID list has Foil Stamping with Emboss and another emboss process. ' : '';
+    if (two) return pair({ warn: mixed ? `${mixed}Emboss/Block ${job.f.block} is filled as foil block ${rs(a)} + emboss ${rs(b)}. Please check.` : !emboss ? `Emboss/Block has two prices, ${job.f.block}, but the SID list has no emboss. Filled as foil block ${rs(a)} + emboss ${rs(b)}. Please check.` : '' });
+    if (!foil && !foilEmboss) return { emboss: all, foil: 0, note: 'from the SID list' };
+    if (!emboss) return inFoil({ note: 'from the SID list' });
+    return inFoil({ note: 'please check', warn: `${mixed || 'The SID list has both foil stamping and emboss. '}Emboss/Block has only one price, ${rs(all)}: it is put in Foil Block Cost. Please check.` });
+  }
+  // No process list to read: the typed text decides. "SPOT UV - EMBOSS" is a coating, so beside foil it does not count.
+  const is = readProcesses(job.processes), foil = is.foil || job.foil > 0;
+  if (foil && two) return pair();
+  if (is.emboss || (!foil && /EMBOSS/i.test(job.processes))) return { emboss: all, foil: 0, note: foil ? 'Processes mentions Emboss and foil, with one price: please check' : '' };
+  return inFoil({ note: 'Processes does not mention Emboss: please check', warn: `Emboss/Block has one price, ${rs(all)}, and Processes does not mention Emboss, so it is put in Foil Block Cost. Please check.` });
+}
+
 function pastingType(text) {
   const parts = text.toUpperCase().split('+').filter(p => !/FOIL|BLOCK - |LAMI|KRAFT/.test(p)), has = re => parts.some(p => re.test(p));
   if (has(/FLUT|HOT\s*MELT|HOT\s*GLU/)) return '';
@@ -460,7 +508,9 @@ function pastingType(text) {
 // form = what readForm() returned. Result: rows to review, in the order they must be set.
 // ask: a person must enter it. keep: comes from the sales inquiry, so a different value on the form is not replaced unless ticked.
 function buildPlan(job, form) {
-  const v = form.values, fields = [], warnings = [], manual = [], is = readProcesses(job.processes);
+  const v = form.values, fields = [], warnings = [], manual = [], is = readProcesses(job.processes), sid = sidProcesses(form);
+  const { onlySid, onlySheet } = compareProcesses(job.processes, sid);
+  if (onlySid.length || onlySheet.length) warnings.push(`The typed Processes and the SID process list differ.${onlySid.length ? ` Only in the SID list: ${onlySid.join(', ')}.` : ''}${onlySheet.length ? ` Only in the Excel text: ${onlySheet.join(', ')}.` : ''} The SID list is what sales asked for. Please check.`);
   const add = (field, label, value, note = '', ask = false, keep = false) => fields.push({ field, label, value, note, ask, keep });
   const fromInquiry = (field, label, value) => add(field, label, value, 'from the inquiry', false, true);
 
@@ -574,7 +624,7 @@ function buildPlan(job, form) {
   }
 
   // Punching, die, block
-  const punching = is.punch || job.die > 0; // a job with a die is punched, even when Processes does not say so
+  const punching = is.punch || sid.some(x => /punching/i.test(x)) || job.die > 0; // a job with a die is punched, even when Processes does not say so
   if (job.punching && punching) {
     const [n, rate] = countRate(parseFormula(job.f.punching)) ?? punchingSplit(job.punching, job.sheets);
     add('ofs_punching_pulling', 'Punching Pulling', n);
@@ -587,20 +637,16 @@ function buildPlan(job, form) {
     if (die) add('ofs_die_rule_length_mm', 'Total Rule Length (mm)', die.mm, 'from the sheet');
     add('ofs_die_cost', 'Die Cost', round(job.die)); // the form does not calculate it while filling
   }
-  if (job.block) {
-    // 5000 + 2000 on a foil job is foil block + emboss. A single price is emboss when Processes mentions it, otherwise foil block, and the
-    // user is told. "SPOT UV - EMBOSS" is a coating, so beside foil it does not count.
-    const parts = addends(open(parseFormula(job.f.block))), foil = is.foil || job.foil > 0, both = foil && parts.length === 2, onlyFoil = !both && !is.emboss && (foil || !/EMBOSS/i.test(job.processes));
-    if (onlyFoil) warnings.push(`Emboss/Block has one price, ₹${round(job.block)}, and Processes does not mention Emboss, so it is put in Foil Block Cost. Please check.`);
+  const split = job.block ? splitBlock(job, sid) : null;
+  if (split) {
     const material = /ALLOY/i.test(job.processes) ? 'Alloy' : /COPPER/i.test(job.processes) ? 'Copper' : /BRASS/i.test(job.processes) ? 'Brass' : /3D/i.test(job.processes) ? '3D Block' : '';
-    const [emboss, block] = both ? [parts[1].v, parts[0].v] : onlyFoil ? [0, job.block] : [job.block, 0];
-    add('ofs_block_required', 'Block Required ?', both ? 'Foil & Emboss' : onlyFoil ? 'Foil' : 'Emboss', both ? `${job.f.block} is foil block + emboss` : onlyFoil ? 'Processes does not mention Emboss: please check' : foil ? 'Processes mentions Emboss and foil, with one price: please check' : '');
-    if (!onlyFoil) add('ofs_type_of_emboss_material', 'Type of Emboss Material', /RUBBER/i.test(job.processes) ? 'Rubber' : 'Magnesium', /RUBBER/i.test(job.processes) && /MEG|MAGN/i.test(job.processes) ? 'the sheet names Rubber and Magnesium: please check' : /RUBBER|MEG|MAGN/i.test(job.processes) ? 'from the sheet' : 'not in the sheet: please check');
-    add('ofs_emboss_cost', 'Emboss Cost', emboss);
-    if (foil || onlyFoil) {
-      add('ofs_type_of_foil_material', 'Type of Foil Block Material', material || v.ofs_type_of_foil_material || '', material ? 'from the sheet' : 'Copper, Alloy, Brass, 3D Block or Magnesium', block > 0);
-      add('ofs_foil_block_cost', 'Foil Block Cost', block);
-    }
+    const stated = /RUBBER/i.test(job.processes) ? 'Rubber' : /MEG|MAGN/i.test(job.processes) ? 'Magnesium' : '';
+    if (split.warn) warnings.push(split.warn);
+    add('ofs_block_required', 'Block Required ?', split.ask ? '' : blockRequired(split.emboss, split.foil), split.note, !!split.ask);
+    if (split.ask || split.emboss) add('ofs_type_of_emboss_material', 'Type of Emboss Material', stated || (split.ask ? '' : 'Magnesium'), stated === 'Rubber' && /MEG|MAGN/i.test(job.processes) ? 'the sheet names Rubber and Magnesium: please check' : stated ? 'from the sheet' : 'not in the sheet: please check');
+    add('ofs_emboss_cost', 'Emboss Cost', split.ask ? '' : split.emboss, split.note, !!split.ask);
+    if (split.ask || split.foil) add('ofs_type_of_foil_material', 'Type of Foil Block Material', material || v.ofs_type_of_foil_material || '', material ? 'from the sheet' : 'Copper, Alloy, Brass, 3D Block or Magnesium', split.foil > 0);
+    if (split.ask || split.foil || v.ofs_foil_block_cost) add('ofs_foil_block_cost', 'Foil Block Cost', split.ask ? '' : split.foil, split.note, !!split.ask);
   }
   add('ofs_packing_and_forwarding', 'Packing (D)', job.pf, 'P&F');
   // With an amount in Other Charges (2), that is the transport and (1) is extra work charged in the product row.
@@ -645,7 +691,7 @@ function buildPlan(job, form) {
   for (const r of form.product?.rows ?? [form.product?.values]) {
     const list = String(r?.ofs_process_csv ?? '').split(',').map(x => x.trim());
     if (list.some(x => /^foil stamping$/i.test(x)) && list.some(x => /^foil stamping with emboss$/i.test(x)))
-      warnings.push(`The sales inquiry of ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss". Check with sales which one is right.`);
+      warnings.push(`Note: ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss" in the sales inquiry.`);
   }
   if (!punching) place(rowsOf(/fold|cutting/i), job.punching, 'Folding / Cutting');
   if (job.coating) warnings.push(`Coating/Drip-off ₹${job.coating} was not in any sample, so it is not filled.`);
@@ -666,7 +712,7 @@ function buildPlan(job, form) {
     else manual.push(`This sheet has ${form.product.count} products and their pasting is not clear from "${job.f.pasting || job.pasting}". Enter it in each product row and save the popup, before you press the button.`,
       ...list.map(x => `${x.name} ${x.product}: MIS Qty ${x.qty}, Pasting Type ${x.type || '(choose)'}, Pasting Price ${x.price ?? '(choose)'}.`), `Pasting must add up to ₹${job.pasting}.`);
   }
-  return { gsmFar, asked, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
+  return { gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
 }
 
 // Without a formula: the plate charge covers the first 1000 sheets, so pulling is charged on the rest.
@@ -691,7 +737,8 @@ function validate(job, plan, get, rowValue = r => r.value) {
     const pull = ['ofs_front_', 'ofs_back_'].reduce((t, p) => t + num(get(p + 'printing_pulling')) * num(get(p + 'printing_pulling_charges')), 0);
     if (!near(pull, job.pulling)) errors.push(`Pulling (front + back, count × rate) is ₹${pull}, sheet says ₹${job.pulling}.`);
   }
-  if (job.block && !near(sum('ofs_emboss_cost', 'ofs_foil_block_cost'), job.block)) errors.push(`Emboss + foil block must be ₹${job.block}.`);
+  if (job.block && !near(sum('ofs_emboss_cost', 'ofs_foil_block_cost'), job.block)) errors.push(`Emboss + foil block must be ₹${job.block}.${plan.blockAsk ? ' Type it in Emboss Cost or Foil Block Cost.' : ''}`);
+  else if (plan.blockAsk && get('ofs_block_required') !== blockRequired(get('ofs_emboss_cost'), get('ofs_foil_block_cost'))) errors.push(`Block Required must be "${blockRequired(get('ofs_emboss_cost'), get('ofs_foil_block_cost'))}".`);
   return errors;
 }
 
@@ -743,4 +790,4 @@ function checkTotal(job, form) {
 const sameValue = (a, b) => (String(a ?? '').trim() === String(b ?? '').trim())
   || (num(a) === num(b) && !/[a-z]/i.test(`${a ?? ''}${b ?? ''}`));
 
-if (typeof module !== 'undefined') module.exports = { unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue };
+if (typeof module !== 'undefined') module.exports = { compareProcesses, splitBlock, blockRequired, unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue };

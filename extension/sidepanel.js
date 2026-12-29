@@ -145,12 +145,18 @@ function show() {
     if (locked) r.note = 'not editable on the form, so it is not filled';
     r.tick = el('input', { type: 'checkbox', disabled: locked, checked: !locked && !same && r.value !== '' && !(r.keep && (r.field === 'ofs_gsm_micron' || (String(r.now ?? '') && r.now !== 0))), ariaLabel: `Fill ${r.label}` });
     r.input = el('input', { type: 'text', disabled: locked, value: r.value, ariaLabel: r.label });
-    r.input.addEventListener('input', () => { r.tick.checked = !sameValue(r.now, r.input.value); check(); });
+    r.input.addEventListener('input', () => {
+      r.tick.checked = !sameValue(r.now, r.input.value);
+      if (plan.blockAsk && /^ofs_(emboss|foil_block)_cost$/.test(r.field)) { // Block Required follows the amounts
+        const at = f => plan.fields.find(x => x.field === f), need = at('ofs_block_required');
+        need.input.value = blockRequired(reviewed('ofs_emboss_cost'), reviewed('ofs_foil_block_cost')); need.tick.checked = !sameValue(need.now, need.input.value);
+      }
+      check();
+    });
     r.tick.addEventListener('change', () => { r.touched = true; check(); });
     return r.row = el('tr', {}, el('td', {}, r.tick), el('td', {}, r.label, el('small', { textContent: r.note })),
       el('td', { textContent: r.now ?? '' }), el('td', {}, same && r.value !== '' ? el('span', { className: 'good', textContent: '✓ ' }) : '', r.input));
   }));
-  if (form.dirty) $('notes').prepend(box('This form already has unsaved changes.', 'warn'));
   if (mine.length > 1) $('notes').prepend(box(`Using column ${job.quotation}. ${mine.length} columns are linked to this form: ${mine.map(j => j.quotation).join(', ')}.`, 'warn'));
   $('mismatch').hidden = right; $('sure').checked = false;
   if (!right) $('notes').prepend(box(`Column ${job.quotation} (${job.product}) is not linked to ${form.name}. Is this the right quotation?`, 'bad'));
@@ -177,7 +183,10 @@ const nextStep = () => steps().find(s => !s.done && !skipped.includes(s.id));
 function showSteps() {
   const next = nextStep();
   $('steps').replaceChildren(...steps().map(s => el('li', { className: s === next || s.id === next?.id ? 'now' : '', textContent: `${s.done ? '✓ ' : skipped.includes(s.id) ? 'Skipped: ' : ''}${s.text}` })));
-  $('fill').textContent = !next ? '✓ All steps are done' : started ? 'Continue' : 'Fill everything';
+  // The first press is answered on the button itself: other colour and other words.
+  $('fill').textContent = !next ? '✓ All steps are done' : confirmed ? 'Press again: unsaved changes will be lost' : started ? 'Continue' : 'Fill everything';
+  $('fill').className = confirmed ? 'again' : '';
+  $('unsaved').replaceChildren(...(form.dirty && !filled ? [box(confirmed ? 'The form has unsaved changes. Filling reloads the form and loses them. Press the orange button to go on, or save the form first.' : 'This form already has unsaved changes.', 'warn')] : []));
   $('skip').hidden = !next || !(['product', 'other'].includes(next.id) || (next.id === 'check' && !form.dirty && started)); // a saved total that differs can be accepted
 }
 $('skip').addEventListener('click', () => { const next = nextStep(); if (next && !working) { skipped.push(next.id); say(''); check(); } });
@@ -191,6 +200,16 @@ async function reread(mine, wait) {
   form = again.result; review(mine, true);
   for (const r of [...plan.fields, ...plan.rows]) if (edits.has(key(r)) && !r.tick.disabled) { [r.input.value, r.tick.checked] = edits.get(key(r)); r.touched = true; }
   check(); return true;
+}
+
+// While the second press is awaited: if the user saves the form meanwhile, the warning goes away.
+async function watchUnsaved(mine) {
+  while (confirmed && job === mine) {
+    await pause(1500);
+    const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
+    if (!confirmed || working || job !== mine || out?.result?.name !== form.name) return;
+    if (!out.result.dirty) { await reread(mine, 500); return; }
+  }
 }
 
 // Each step returns true when the next one may start.
@@ -252,7 +271,7 @@ function totals() {
 $('fill').addEventListener('click', guard(async () => {
   const next = nextStep();
   if (working || !next) return;
-  if (['product', 'other'].includes(next.id) && form.dirty && !confirmed) { confirmed = true; return say('The form has unsaved values, and filling reloads the form and loses them. Press the button again to go on.', 'bad'); }
+  if (['product', 'other'].includes(next.id) && form.dirty && !confirmed) { confirmed = true; log.push(`${new Date().toISOString()} Unsaved changes: asked to press again`); check(); watchUnsaved(job); return; }
   confirmed = false; working = started = true; check();
   try {
     for (let s = next; s; s = nextStep()) if (!await ({ product: doProduct, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
