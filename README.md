@@ -14,6 +14,8 @@ Chrome must be logged in to the quotation site, and to a Google account that can
 1. Double-click **update.bat** in the folder. It downloads the latest version; no Git or login is needed.
 2. In `chrome://extensions` press the reload arrow on "AMP Costing Filler", then reload the quotation page.
 
+If your folder came without update.bat, open [update.bat](update.bat), press **Download raw file**, and put it in the folder that has `manifest.json`.
+
 ## Use
 1. Type the quotation number and press **Open form**.
 2. Check the list. Yellow rows need your input.
