@@ -19,7 +19,7 @@ async function readForm() {
   const ids = [...new Set([...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-cell')].map(c => c.textContent.trim()).filter(t => /^SID-/.test(t)))], product = { count: ids.length, name: ids[0] ?? '' };
   if (ids.length) try {
     product.rows = await window.frappe.db.get_list('Offset Sales Inquiry Details', { filters: { name: ['in', ids] }, order_by: 'name asc', limit: 50,
-      fields: ['name', 'ofs_product_name', 'ofs_mis_qty', 'ofs_pasting_price', 'ofs_total_pasting_cost', 'ofs_unit_price_mis', 'ofs_unit_price', 'ofs_no_of_ups', 'ofs_pasting_type', 'ofs_gsm_micron', 'ofs_process_csv'] });
+      fields: ['name', 'ofs_product_name', 'ofs_qty', 'ofs_mis_qty', 'ofs_pasting_price', 'ofs_total_pasting_cost', 'ofs_unit_price_mis', 'ofs_unit_price', 'ofs_no_of_ups', 'ofs_pasting_type', 'ofs_gsm_micron', 'ofs_process_csv'] });
     if (ids.length === 1) product.values = product.rows[0] ?? null;
     await new Promise(ok => { window.frappe.model.with_doctype('Offset Sales Inquiry Details', ok); setTimeout(ok, 5000); }); // only loads the field list
     product.types = String(window.frappe.get_meta('Offset Sales Inquiry Details')?.fields.find(x => x.fieldname === 'ofs_pasting_type')?.options ?? '').split('\n').map(x => x.trim()).filter(Boolean);

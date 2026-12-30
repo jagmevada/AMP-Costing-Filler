@@ -214,7 +214,7 @@ async function watchUnsaved(mine) {
 
 // Each step returns true when the next one may start.
 async function doProduct() {
-  const mine = job, tries = {};
+  const mine = job, tries = {}, partly = plan.products.some(x => x.partly && !x.done);
   for (let p; (p = plan.products.find(x => !x.done));) {
     const n = plan.products.indexOf(p) + 1, all = plan.products.length;
     if ((tries[p.sid] = (tries[p.sid] ?? 0) + 1) > 2) { say(`${p.sid} ${p.label} did not keep all the new values. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
@@ -226,7 +226,8 @@ async function doProduct() {
     }
     if (!await reread(mine, 2000)) return false;
   }
-  return true;
+  if (partly) say('MIS Qty and Pasting Type are filled. Now enter the Pasting Price in each product popup and save it (see "By hand"), then press Continue.', 'warn');
+  return !partly;
 }
 
 async function doOther() {
