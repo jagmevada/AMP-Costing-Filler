@@ -331,7 +331,8 @@ function chooseStandard(job, cut) {
   for (const x of [[18, 23], [15.75, 20.75], [18, 25], [20, 28], [20.75, 31.5], [20, 30], [19, 25], [23, 36], [25, 36], [15.75, 23], [15.75, 25], [15.75, 28], [20.75, 23], [20.75, 25], [25, 31.5]]) usual.push(orient(x), orient([x[0] / 2, x[1]]), orient([x[0], x[1] / 2]));
   const covers = s => s[0] >= cut[0] - 0.3 && s[1] >= cut[1] - 0.3;
   const right = s => covers(s) && near(cost(s), want, Math.max(2, want * 0.002));
-  return { size: want ? options.find(right) ?? usual.find(right) : null, guess: options.find(covers) ?? null };
+  const nearest = usual.filter(right).sort((a, b) => Math.abs(cost(a) - want) - Math.abs(cost(b) - want))[0];
+  return { size: want ? options.find(right) ?? nearest ?? null : null, guess: options.find(covers) ?? null };
 }
 
 // Reel width replaces the cutting dimension it covers with least waste.
@@ -447,7 +448,12 @@ function pieceTerm(n) {
 const DEAR = [[/manual/i, 6], [/4 corner|6 corner/i, 5], [/twice|thrice/i, 4], [/bottom/i, 3], [/autolock|crash/i, 2], [/fitment|sleeve/i, 1.5], [/./, 1]], dear = x => (DEAR.find(([re]) => re.test(x.type))?.[1] ?? 0) + (/two-way/i.test(x.csv) && !/two-way/i.test(x.type) ? 3 : 0) + (/window/i.test(x.csv) ? 0.2 : 0);
 // A sheet with several products: pieces are UPS x sheets (the quantity sales asked for when it is practically the same), and "8000*0.25+2000*1"
 // gives the price for the products whose pieces add up to 8000 and to 2000. price is null when that is not clear, 0 when nothing is pasted.
-function splitProducts(job, rows, options) {
+function splitProducts(job, rows, options, extra = 0) {
+  if (extra) { // extra work is shared by all pasted pieces
+    const list = splitProducts(job, rows, options), pasted = list.filter(x => x.price !== 0), each = extra / pasted.reduce((t, x) => t + x.qty, 0);
+    for (const x of pasted) if (x.price !== null || !job.pasting) x.price = round((x.price ?? 0) + each, 4);
+    return list;
+  }
   const list = rows.map(r => { const made = num(r.ofs_no_of_ups) * job.actual, asked = num(r.ofs_qty), qty = made && asked && Math.abs(made - asked) <= made * 0.002 ? asked : made || num(r.ofs_mis_qty); return { name: r.name, product: r.ofs_product_name, csv: String(r.ofs_process_csv ?? ''), qty, type: r.ofs_pasting_type || pastingFromProduct(r.ofs_process_csv, options), price: null }; });
   const terms = addends(open(parseFormula(job.f.pasting))).map(pieceTerm), sum = l => l.reduce((t, x) => t + x.qty, 0), all = sum(list), close = (a, b) => Math.abs(a - b) <= Math.max(1, b * 0.004);
   const pasted = list.filter(x => x.type), base = pasted.length ? pasted : list; for (const x of list) if (!base.includes(x)) x.price = 0; // nothing to paste
@@ -497,7 +503,7 @@ function splitBlock(job, sid) {
   const [a, b] = two ? [parts[0].v, parts[1].v] : [], inFoil = extra => ({ emboss: 0, foil: all, ...extra }), pair = extra => ({ emboss: b, foil: a, note: `${job.f.block} is foil block + emboss`, ...extra });
   if (sid.length) {
     const foil = has(/^foil stamping$/i), foilEmboss = has(/^foil stamping with emboss$/i), emboss = has(/^(emboss|deboss\w*|auto punching with emboss)$/i);
-    if (!foil && !foilEmboss && !emboss && has(/^spot uv|^uv foiler/i)) return { spot: true, warn: `Emboss/Block ${rs(all)}: the SID process list has no emboss and no foil, so it is added to the Spot UV amount. Please check.` };
+    if (!foil && !foilEmboss && !emboss && has(/^spot uv|^uv foiler|^cold seal/i)) return { spot: true, warn: `Emboss/Block ${rs(all)}: the SID process list has no emboss and no foil, so it is added to the Spot UV amount. Please check.` };
     if (!foil && !foilEmboss && !emboss) return { ask: true, note: 'your choice: no emboss or foil in the SID list', warn: `Emboss/Block ${rs(all)}: the SID process list has no emboss and no foil. Type the amount in Emboss Cost or Foil Block Cost below, then Fill everything can go on.` };
     if (foilEmboss && !emboss) return inFoil({ note: 'Foil Stamping with Emboss: all in foil block' });
     const mixed = foilEmboss ? 'The SID list has Foil Stamping with Emboss and another emboss process. ' : '';
@@ -613,7 +619,7 @@ function buildPlan(job, form) {
     // (A + (b*C)) + (D + (e*F)): front plate, pantone count * price, then the same for the back
     const n = plates.reduce((t, s) => t + s.pantone, 0);
     if (n !== is.pantone && !plates[0].old) warnings.push(`Plate Charge formula has ${n} pantone plate(s) but "Processes" says ${is.pantone}. Using the formula.`);
-    const single = !is.cmyk && !is.pantone && !is.uv && is.black && sid.some(x => /^printing single color/i.test(x)) && !sid.some(x => /cmyk|pantone/i.test(x));
+    const single = /^Insert/.test(v.ofs_segment ?? '') && !is.cmyk && !is.pantone && !is.uv && is.black && sid.some(x => /^printing single color/i.test(x)) && !sid.some(x => /cmyk|pantone/i.test(x));
     plates.forEach((s, i) => {
       const p = i ? B : F, side = i ? 'Back ' : twoSided ? 'Front ' : '', [count, rate, guess] = pulls?.[i] ?? [0, 0];
       const sets = !is.pantone && !twoSided ? countRate(parseFormula(job.f.plate))?.[0] ?? 1 : 1; // 5000*2 = two sets
@@ -662,8 +668,10 @@ function buildPlan(job, form) {
     if (die) add('ofs_die_rule_length_mm', 'Total Rule Length (mm)', die.mm, 'from the sheet');
     add('ofs_die_cost', 'Die Cost', round(job.die)); // the form does not calculate it while filling
   }
-  let split = job.block ? splitBlock(job, sid) : null; const inSpot = split?.spot ? job.block : 0;
-  if (inSpot) { warnings.push(split.warn); split = null; }
+  // Cold Seal is a kind of Spot UV. A job with both has two prices: the sheet keeps the Spot UV one in Emboss / Block, only to tell them apart.
+  const onForm = re => form.other.some(r => re.test(r.process));
+  let split = job.block ? splitBlock(job, sid) : null; const coldSpot = !!split && job.spot > 0 && onForm(/cold seal/i) && onForm(/spot/i) && (split.spot || !onForm(/foil(?!er)/i)), inSpot = split?.spot || coldSpot ? job.block : 0;
+  if (inSpot) { warnings.push(coldSpot ? `The form has Cold Seal and Spot UV: Spot UV / Scodix ₹${round(job.spot)} goes in Cold Seal and Emboss/Block ₹${round(job.block)} in Spot UV. Please check.` : split.warn); split = null; }
   if (split) {
     const material = /ALLOY/i.test(job.processes) ? 'Alloy' : /COPPER/i.test(job.processes) ? 'Copper' : /BRASS/i.test(job.processes) ? 'Brass' : /3D/i.test(job.processes) ? '3D Block' : '';
     const stated = /RUBBER/i.test(job.processes) ? 'Rubber' : /MEG|MAGN/i.test(job.processes) ? 'Magnesium' : '';
@@ -681,9 +689,9 @@ function buildPlan(job, form) {
   const load = k => { const v = job[k], f = factors(job.f[k]); if (!v) return -9; if (/[A-Z]+12\b/.test(job.f[k] ?? '') || f.some(x => Math.abs(x - kg) <= kg * 0.12)) return 3; if (f.some(x => job.qty && Math.abs(x - job.qty) <= job.qty * 0.02)) return -3; return 0; };
   let transport = '', work = ''; const l1 = load('other1'), l2 = load('other2');
   if (job.other1 && job.other2) { transport = l1 === l2 ? (works.length ? 'other1' : 'other2') : l1 > l2 ? 'other1' : 'other2'; work = transport === 'other1' ? 'other2' : 'other1'; }
-  else if (job.other1 || job.other2) { const only = job.other1 ? 'other1' : 'other2', score = job.other1 ? l1 : l2; if (works.length && score <= 0) work = only; else transport = only; }
+  else if (job.other1 || job.other2) { const only = job.other1 ? 'other1' : 'other2', score = job.other1 ? l1 : l2, named = /WINDOW|BLANKET|BAG|ENVELOPE|BACK TO BACK|SCREEN/i.test(job.processes) || !/TRANS/i.test(job.processes); if (works.length && score <= 0 && (named || score < 0)) work = only; else transport = only; }
   add('ofs_forwarding', 'Forwarding (D)', transport ? job[transport] : 0, transport === 'other2' ? 'Other Charges (2): please check' : 'Other Charges (1)');
-  const workAmount = work ? job[work] : 0; if (work && works.length !== 1) manual.push(`${work === 'other1' ? 'Other Charges (1)' : 'Other Charges (2)'} ₹${job[work]}: enter it in the row it belongs to.`);
+  const workAmount = work ? job[work] : 0; if (work && works.length > 1) manual.push(`${work === 'other1' ? 'Other Charges (1)' : 'Other Charges (2)'} ₹${job[work]}: enter it in the row it belongs to.`);
 
   // Process rows come from the sales inquiry; only their price is filled. A "Both Side" row is charged twice by the form.
   const weight = r => (/both/i.test(r.sides) ? 2 : 1), weights = form.surface.reduce((t, r) => t + weight(r), 0);
@@ -710,13 +718,24 @@ function buildPlan(job, form) {
   };
   // UV Foiler is the Scodix machine: it belongs to the sheet's "Spot UV / Scodix" row and is not foil stamping. Checked on 45 finished jobs:
   // without a Foil Stamping row, staff put the sheet's foil amount in UV Foiler too.
-  const foilRows = rowsOf(/foil(?!er)/i), scodix = rowsOf(/foiler|scodix/i), spots = rowsOf(/spot/i), uvLabel = 'Spot UV / Scodix';
-  const settled = near(sumOf([...foilRows, ...scodix, ...spots]), job.foil + spotAll); // also when the user divided the amounts
+  const foilRows = rowsOf(/foil(?!er)/i), scodix = rowsOf(/foiler|scodix/i), spots = rowsOf(/spot/i), cold = rowsOf(/cold seal/i), uvLabel = 'Spot UV / Scodix';
+  const settled = near(sumOf([...foilRows, ...scodix, ...spots, ...cold]), job.foil + spotAll); // also when the user divided the amounts
   const foilInScodix = job.foil > 0 && !foilRows.length && scodix.length > 0;
-  if (scodix.length && spots.length && foilInScodix) warnings.push(`The form has both Spot UV and UV Foiler (Scodix), and no Foil Stamping. As staff usually do, foil ₹${round(job.foil)} goes in UV Foiler and ${uvLabel} ₹${round(spotAll)} in Spot UV. Please check.`);
+  if (cold.length) {
+    // Without a foil row, an amount in the sheet's Foil Stamping row is the Cold Seal price.
+    const foilInCold = job.foil > 0 && !foilRows.length && !scodix.length;
+    if (foilInCold) warnings.push(`The form has no Foil Stamping row, so foil ₹${round(job.foil)} goes in Cold Seal. Please check.`);
+    if (!settled) {
+      place(foilInCold ? cold : foilRows.length ? foilRows : scodix, job.foil, 'Foil Stamping');
+      if (coldSpot) { place(cold, job.spot, uvLabel); place(spots, job.block, 'Emboss / Block'); }
+      else if (foilInCold && spots.length) place(spots, spotAll, uvLabel);
+      else if (!foilInCold && !spots.length && (foilInScodix || !scodix.length)) place(cold, spotAll, uvLabel);
+      else if (spotAll) warnings.push(`The form has several rows for ${uvLabel} ₹${round(spotAll)}${job.f.spot ? ` = ${job.f.spot}` : ''} (${[...cold, ...spots, ...scodix].map(r => r.process).join(', ')}). Type each part in its own row before filling.`);
+    }
+  } else if (scodix.length && spots.length && foilInScodix) warnings.push(`The form has both Spot UV and UV Foiler (Scodix), and no Foil Stamping. As staff usually do, foil ₹${round(job.foil)} goes in UV Foiler and ${uvLabel} ₹${round(spotAll)} in Spot UV. Please check.`);
   else if (scodix.length && spots.length && spotAll) warnings.push(`The form has both Spot UV and UV Foiler (Scodix), but the sheet has one amount for them: ₹${round(spotAll)}${job.f.spot ? ` = ${job.f.spot}` : ''}. ${settled ? 'The amounts on the form add up; please check them.' : 'Type each part in its own row before filling.'}`);
   else if (foilInScodix) warnings.push(`The form has no Foil Stamping row, so foil ₹${round(job.foil)}${spotAll ? ` and ${uvLabel} ₹${round(spotAll)} go together` : ' goes'} in UV Foiler (Scodix). Please check.`);
-  if (!settled) {
+  if (!settled && !cold.length) {
     if (foilInScodix && !spots.length) place(scodix, job.foil + spotAll, `Foil + ${uvLabel}`);
     else {
       place(foilInScodix ? scodix : foilRows, job.foil, 'Foil Stamping');
@@ -728,29 +747,32 @@ function buildPlan(job, form) {
     if (list.some(x => /^foil stamping$/i.test(x)) && list.some(x => /^foil stamping with emboss$/i.test(x)))
       warnings.push(`Note: ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss" in the sales inquiry.`);
   }
-  if (spotAll && form.other.some(r => /cold seal/i.test(r.process) && !num(r.cost))) warnings.push(`The form has a Cold Seal row. The sheet has no amount of its own for it: check whether ${uvLabel} ₹${round(job.spot)} belongs there.`);
   if (workAmount && works.length === 1) place(works, workAmount, 'Other Charges');
   if (!punching) { const folds = rowsOf(/fold/i); place(folds.length ? folds : rowsOf(/cutting/i), job.punching, 'Folding / Cutting'); }
   if (job.coating) warnings.push(`Coating/Drip-off ₹${job.coating} was not in any sample, so it is not filled.`);
-  // The product popup. Total Pasting Cost and Total Price are calculated there.
-  const typeNow = form.product?.values?.ofs_pasting_type || '', type = typeNow || (job.pasting ? pastingFromProduct(form.product?.values?.ofs_process_csv, form.product?.types) || validType(pastingType(job.processes), form.product?.types) : ''); // an existing type is kept
-  if (job.pasting && !type && (form.product?.count ?? 1) === 1) warnings.push('Pasting Type is blank and not clear in the sheet. Choose it in the product popup.');
-  const product = { ofs_mis_qty: job.qty, ...(type && { ofs_pasting_type: type }), ...(job.pasting && job.qty && { ofs_pasting_price: round(job.pasting / job.qty, 4) }), ...(form.product?.values && { ofs_unit_price_mis: num(form.product.values.ofs_unit_price_mis) }) };
+  // The product popup. Total Pasting Cost and Total Price are calculated there. Extra work without a row of its own (two-way tape, thread) is part of the pasting price.
+  const pastes = job.pasting > 0 || sid.some(x => /past|crash\s*lock|pinning/i.test(x)), extra = workAmount && !works.length && pastes ? workAmount : 0, pasting = job.pasting + extra;
+  if (workAmount && !works.length && !pastes) manual.push(`${work === 'other1' ? 'Other Charges (1)' : 'Other Charges (2)'} ₹${round(workAmount)}: enter it in the row it belongs to.`);
+  if (extra) warnings.push(`${work === 'other1' ? 'Other Charges (1)' : 'Other Charges (2)'} ₹${round(extra)} has no row on the form, so it is added to the pasting price. Please check.`);
+  const typeNow = form.product?.values?.ofs_pasting_type || '', type = typeNow || (pasting ? pastingFromProduct(form.product?.values?.ofs_process_csv, form.product?.types) || validType(pastingType(job.processes), form.product?.types) : ''); // an existing type is kept
+  if (pasting && !type && (form.product?.count ?? 1) === 1) warnings.push('Pasting Type is blank and not clear in the sheet. Choose it in the product popup.');
+  const product = { ofs_mis_qty: job.qty, ...(type && { ofs_pasting_type: type }), ...(pasting && job.qty && { ofs_pasting_price: round(pasting / job.qty, 4) }), ...(form.product?.values && { ofs_unit_price_mis: num(form.product.values.ofs_unit_price_mis) }) };
   if (job.ups && form.product?.values && !num(form.product.values.ofs_no_of_ups)) product.ofs_no_of_ups = job.ups;
-  const many = (form.product?.count ?? 1) > 1, inRow = form.product?.values, productDone = !!inRow && Object.entries(product).every(([k, x]) => (typeof x === 'string' ? inRow[k] === x : near(num(inRow[k]), x, 0.0005))) && (!job.pasting || near(num(inRow.ofs_total_pasting_cost), job.pasting));
+  const many = (form.product?.count ?? 1) > 1, inRow = form.product?.values, productDone = !!inRow && Object.entries(product).every(([k, x]) => (typeof x === 'string' ? inRow[k] === x : near(num(inRow[k]), x, 0.0005))) && (!pasting || near(num(inRow.ofs_total_pasting_cost), pasting));
   // One popup per product row. Unit Price (MIS) is written back unchanged here, because the popup would otherwise put in a price calculated
   // before the costing is complete. It is filled at the end, see unitPrices.
   const kept = (row, values, cost) => !!row && Object.entries(values).every(([k, x]) => (typeof x === 'string' ? row[k] === x : near(num(row[k]), x, 0.0005))) && (!cost || near(num(row.ofs_total_pasting_cost), cost));
-  let products = many ? [] : [{ sid: form.product?.name ?? '', label: job.product, values: product, cost: job.pasting, done: productDone }];
+  let products = many ? [] : [{ sid: form.product?.name ?? '', label: job.product, values: product, cost: pasting, done: productDone }];
   if (many) {
-    const list = form.product.rows?.length === form.product.count ? splitProducts(job, form.product.rows, form.product.types) : [], cost = x => round((x.price ?? 0) * x.qty);
-    const clear = list.length > 0 && list.every(x => x.qty && (!job.pasting || x.price === 0 || (x.price !== null && x.type))) && Math.abs(list.reduce((t, x) => t + cost(x), 0) - job.pasting) <= Math.max(1, job.pasting * 0.004);
-    if (clear) products = list.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(job.pasting && x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }; return { sid: x.name, label: x.product, values, cost: cost(x), done: kept(form.product.rows[i], values, cost(x)) }; });
+    const list = form.product.rows?.length === form.product.count ? splitProducts(job, form.product.rows, form.product.types, extra) : [], cost = x => round((x.price ?? 0) * x.qty);
+    const clear = list.length > 0 && !(extra && list.some(x => x.price === 0)) && // which products the extra work is for is then not known (QN 4342)
+      list.every(x => x.qty && (!pasting || x.price === 0 || (x.price !== null && x.type))) && Math.abs(list.reduce((t, x) => t + cost(x), 0) - pasting) <= Math.max(1, pasting * 0.004);
+    if (clear) products = list.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(pasting && x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }; return { sid: x.name, label: x.product, values, cost: cost(x), done: kept(form.product.rows[i], values, cost(x)) }; });
     else {
       // What is certain is filled: the quantity and the type. The price stays 0 (the popup would load a standard one) and is typed by the user. A row that already has a quantity is left alone.
       if (list.length && list.every(x => x.qty)) products = list.map((x, i) => ({ sid: x.name, label: x.product, partly: true, values: { ofs_mis_qty: x.qty, ...(x.type && { ofs_pasting_type: x.type, ofs_pasting_price: 0 }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }, cost: 0, done: num(form.product.rows[i].ofs_mis_qty) > 0 }));
-      manual.push(`This sheet has ${form.product.count} products and their pasting is not clear from "${job.f.pasting || job.pasting}". ${products.length ? 'The button fills MIS Qty and Pasting Type and then waits: enter the Pasting Price in each popup.' : 'Enter it in each product row and save the popup, before you press the button.'}`,
-        ...list.map(x => `${x.name} ${x.product}: MIS Qty ${x.qty}, Pasting Type ${x.type || '(choose)'}, Pasting Price ${x.price ?? '(choose)'}.`), `Pasting must add up to ₹${job.pasting}.`);
+      manual.push(`This sheet has ${form.product.count} products and their pasting is not clear from "${job.f.pasting || pasting}". ${products.length ? 'The button fills MIS Qty and Pasting Type and then waits: enter the Pasting Price in each popup.' : 'Enter it in each product row and save the popup, before you press the button.'}`,
+        ...list.map(x => `${x.name} ${x.product}: MIS Qty ${x.qty}, Pasting Type ${x.type || '(choose)'}, Pasting Price ${x.price ?? '(choose)'}.`), `Pasting must add up to ₹${pasting}.`);
     }
   }
   return { gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
@@ -787,16 +809,18 @@ function validate(job, plan, get, rowValue = r => r.value) {
 function compareTotals(job, form) {
   const v = form.values, s = (rows, re) => rows.filter(r => !re || re.test(r.process)).reduce((t, r) => t + num(r.total), 0);
   const printing = num(v.ofs_front_printing_total_cost) + num(v.ofs_back_printing_total_cost), uvInLami = readProcesses(job.processes).uv && !(job.plate > 0 && !job.pulling);
+  const block = num(v.ofs_emboss_cost) + num(v.ofs_foil_block_cost), inUv = job.block > 0 && !block, UV = /foil|spot|scodix|cold seal/i, CUT = /fold|cutting/i; // a block price can be in the Spot UV row
+  const pasted = (form.product?.rows ?? [form.product?.values]).reduce((t, r) => t + num(r?.ofs_total_pasting_cost), 0), extra = near(pasted, job.pasting) ? 0 : [job.other1, job.other2].find(x => x && near(pasted, job.pasting + x)) ?? 0; // extra work can be in the pasting price
   const totals = [
     ['Paper (with other paper charges)', job.paperTotal + job.paperOther, num(v.ofs_total_paper_cost)],
     ...(uvInLami ? [['Printing + lamination (UV rate is in the lamination cell)', job.plate + job.pulling + job.lamiTotal, printing + s(form.surface)]]
       : [['Printing (plates + pulling)', job.plate + job.pulling, printing], ['Lamination', job.lamiTotal, s(form.surface)]]),
-    ['Foil + Spot UV', job.foil + job.spot, s(form.other, /foil|spot|scodix/i)],
-    ['Punching / Folding / Cutting', job.punching, num(v.ofs_total_punching_cost) + s(form.other, /fold|cutting/i)],
+    [inUv ? 'Foil + Spot UV + Block' : 'Foil + Spot UV', job.foil + job.spot + (inUv ? job.block : 0), s(form.other, UV)],
+    ['Punching / Folding / Cutting', job.punching, num(v.ofs_total_punching_cost) + s(form.other, CUT)],
     ['Die', job.die, num(v.ofs_die_cost)],
-    ['Emboss / Block', job.block, num(v.ofs_emboss_cost) + num(v.ofs_foil_block_cost)],
-    ['Packing + Forwarding', job.pf + (job.other2 || job.other1), num(v.ofs_packing_and_forwarding) + num(v.ofs_forwarding)],
-    ['Pasting', job.pasting, (form.product?.rows ?? [form.product?.values]).reduce((t, r) => t + num(r?.ofs_total_pasting_cost), 0)],
+    ...(inUv ? [] : [['Emboss / Block', job.block, block]]),
+    ['Packing + Forwarding + other work', job.pf + job.other1 + job.other2 - extra, num(v.ofs_packing_and_forwarding) + num(v.ofs_forwarding) + s(form.other.filter(r => !UV.test(r.process) && !CUT.test(r.process)))],
+    ['Pasting', job.pasting + extra, pasted],
     ['Total Cost (includes pasting)', job.total, num(v.ofs_total_cost)],
   ].map(([label, sheet, onForm]) => ({ label, sheet: round(sheet), form: round(onForm), ok: near(sheet, onForm), note: '' }));
   if (!totals.at(-1).ok && form.dirty) totals.at(-1).note = 'The form updates this when you save, and needs pasting from the product row.';

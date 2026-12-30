@@ -16,7 +16,13 @@ async function readForm() {
     for (const r of surface) { const p = found.find(x => x.name === r.process); if (p) Object.assign(r, { min: p.min_rate || 0, max: p.max_rate || 0 }); }
   } catch { /* no access to the list: rates are proposed without limits */ }
   // The product row is a separate record; pasting and the MIS unit price are kept there. Read only.
-  const ids = [...new Set([...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-cell')].map(c => c.textContent.trim()).filter(t => /^SID-/.test(t)))], product = { count: ids.length, name: ids[0] ?? '' };
+  // The table draws only the rows in view, and nothing for a moment after a save, so the list of products comes from the data; the drawn rows are the fallback.
+  let ids = [...new Set([...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-cell')].map(c => c.textContent.trim()).filter(t => /^SID-/.test(t)))];
+  try {
+    const linked = (await window.frappe.db.get_list('Offset Sales Inquiry Details', { filters: { ofs_sales_quotation: f.doc.name }, fields: ['name'], order_by: 'name asc', limit: 50 })).map(x => x.name);
+    if (linked.length && ids.every(x => linked.includes(x))) ids = linked;
+  } catch { /* no access: the drawn rows are used */ }
+  const product = { count: ids.length, name: ids[0] ?? '' };
   if (ids.length) try {
     product.rows = await window.frappe.db.get_list('Offset Sales Inquiry Details', { filters: { name: ['in', ids] }, order_by: 'name asc', limit: 50,
       fields: ['name', 'ofs_product_name', 'ofs_qty', 'ofs_mis_qty', 'ofs_pasting_price', 'ofs_total_pasting_cost', 'ofs_unit_price_mis', 'ofs_unit_price', 'ofs_no_of_ups', 'ofs_pasting_type', 'ofs_gsm_micron', 'ofs_process_csv'] });
@@ -108,8 +114,15 @@ async function fillProduct(name, sid, values, pastingCost) {
   const f = window.cur_frm, wait = ms => new Promise(r => setTimeout(r, ms));
   if (!f || f.doctype !== 'Sales Quotation' || f.doc.name !== name) return { error: 'The page changed. Open the quotation again.' };
   if (!['Pending', 'Layout Set', 'Sent to MIS', 'Sent to MIS for Revision'].includes(f.doc.status)) return { error: `Status is "${f.doc.status}", so nothing was filled.` };
-  const row = [...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-row')].find(r => [...r.querySelectorAll('.ag-cell')].some(c => c.textContent.trim() === sid));
-  if (!row) return { error: `The product row ${sid} is not visible in the table. Scroll to it and press Continue.` };
+  const find = () => [...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-row')].find(r => [...r.querySelectorAll('.ag-cell')].some(c => c.textContent.trim() === sid));
+  let row = find();
+  for (let i = 0; i < 40 && !row; i++) { // not drawn yet: bring the table into view, page through it and wait, up to 10 seconds
+    const box = f.$wrapper[0].querySelector('.ag-root-wrapper'), view = f.$wrapper[0].querySelector('.ag-body-viewport');
+    box?.scrollIntoView({ block: 'center' });
+    if (view) view.scrollTop = view.scrollTop + view.clientHeight >= view.scrollHeight - 1 ? 0 : view.scrollTop + view.clientHeight;
+    await wait(250); row = find();
+  }
+  if (!row) return { error: `The product row ${sid} did not appear in the table. Scroll to it and press Continue.` };
   const ready = () => window.cur_dialog?.fields_dict?.ofs_pasting_price && window.cur_dialog.fields_dict.ofs_unit_price_mis && window.cur_dialog.$wrapper?.is(':visible');
   if (!ready()) {
     row.scrollIntoView({ block: 'center' });

@@ -321,7 +321,7 @@ async function doPrice() {
   const tries = {}, rs = n => `₹${n.toLocaleString('en-IN')}`;
   await refresh();
   if (form.dirty) { say('The form has unsaved values. Save it, then press Continue.', 'bad'); return false; }
-  if (!unitPrices(form).length) { say('The product rows are not visible, so Unit Price (MIS) was not filled. Scroll to the product table and press Continue.', 'bad'); return false; }
+  if (!unitPrices(form).length) { say('BSS did not give the product rows, so Unit Price (MIS) was not filled. Press Continue to try again.', 'bad'); return false; }
   for (let p; (p = unitPrices(form).find(x => !x.done));) {
     if (!p.price) { say(`${p.sid} ${p.label} has no calculated Unit Price, so Unit Price (MIS) was not filled.`, 'bad'); return false; }
     if ((tries[p.sid] = (tries[p.sid] ?? 0) + 1) > 2) { say(`${p.sid} ${p.label} did not keep Unit Price (MIS) ${p.price}. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
