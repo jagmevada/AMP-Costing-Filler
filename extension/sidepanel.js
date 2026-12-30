@@ -1,8 +1,15 @@
 const $ = id => document.getElementById(id);
 const HOSTS = ['testpressofs.dbf.ooo', 'bss.ambamultiprint.com']; // a link to any other site is never opened
-const ORIGINS = ['https://docs.google.com/*', 'https://bss.ambamultiprint.com/*'];
+// Two extensions from one source: AMP_MC for Mono Carton (and Insert), AMP_LITHO for Litho Laminated Carton. The manifest says which one this is.
+const MANIFEST = chrome.runtime?.getManifest?.() ?? {}, TOOL = MANIFEST.name ?? '', ORIGINS = MANIFEST.optional_host_permissions ?? [];
+$('tool').textContent = document.title = TOOL || 'AMP costing'; $('folderBox').hidden = TOOL === 'AMP_MC';
+function rightTool() {
+  const litho = form.values.ofs_segment === LITHO, name = form.name;
+  if ((TOOL === 'AMP_MC' && litho) || (TOOL === 'AMP_LITHO' && !litho)) { form = null; throw new Error(`${name} is a ${litho ? 'Litho' : 'Mono Carton or other'} job. Please use the ${litho ? 'AMP_LITHO' : 'AMP_MC'} extension for it.`); }
+}
 const FILLABLE = ['Pending', 'Layout Set', 'Sent to MIS', 'Sent to MIS for Revision'];
 let jobs = [], job, form, plan, tabId, picked = false; // picked: the user chose the column for the next form
+let sheets = [], sheet = null; // Litho: the sheets that hold this quotation, and the one in use
 let chosen = {}; // pasting prices typed in the panel, by SID
 let confirmed = false, skipped = []; // confirmed: the warning about unsaved values was shown
 const log = []; // messages shown, for the debug report
@@ -23,6 +30,7 @@ async function inPage(func, args = []) {
   if (out.result.error) throw new Error(out.result.error);
   return out.result;
 }
+const sameJob = other => (job?.column ?? job) === (other?.column ?? other); // a Litho job is built again after every read; its column stays
 const guard = fn => async () => { try { await fn(); } catch (e) { say(e.message, 'bad'); } };
 const reset = () => { $('review').hidden = $('result').hidden = true; $('choices').replaceChildren(); $('sent').replaceChildren(); };
 const pause = ms => new Promise(r => setTimeout(r, ms));
@@ -59,6 +67,54 @@ $('save').addEventListener('click', guard(async () => {
   await chrome.storage.local.set({ sheet: $('link').value.trim() });
   $('settings').open = false; say('Sheet link saved.');
 }));
+
+// ---- Litho: the quotation's own Excel file, in a Drive folder ----
+const folderId = link => /drive\.google\.com\/(?:drive\/(?:u\/\d+\/)?folders\/|open\?id=)([\w-]{10,})/.exec(link.trim())?.[1];
+chrome.storage?.local.get('folder').then(({ folder }) => { $('folder').value = folder ?? ''; });
+$('saveFolder').addEventListener('click', guard(async () => {
+  if (!folderId($('folder').value)) throw new Error('This is not a Google Drive folder link. Open the folder in Drive and copy the address.');
+  await chrome.storage.local.set({ folder: $('folder').value.trim() }); say('Litho folder saved.');
+}));
+async function inTab(url, tasks) {
+  const tab = await chrome.tabs.create({ url, active: false });
+  try {
+    for (let i = 0; i < 40 && (await chrome.tabs.get(tab.id)).status !== 'complete'; i++) await pause(250);
+    return await Promise.all(tasks.map(async ([func, arg]) => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func, args: [arg] }))[0]?.result));
+  } finally { chrome.tabs.remove(tab.id).catch(() => {}); }
+}
+const readBook = async (buffer, name) => (await readXlsx(buffer)).map(x => readLitho(x, name)).filter(Boolean);
+async function findLitho(j) {
+  const id = folderId($('folder').value); sheets = []; sheet = null;
+  if (!id) { $('settings').open = true; return say('This is a Litho job. Enter the link of the Litho folder in Settings and press Open form again, or choose the Excel file below.', 'warn'); }
+  say('Litho job: looking for its Excel file…');
+  const [list] = await inTab('https://drive.google.com/robots.txt', [[listFolder, id]]);
+  if (!list || list.error) throw new Error(list?.error ?? 'Google Drive did not answer. Try again.');
+  const files = lithoFiles(list.files, j.quotation).slice(0, 12);
+  if (!files.length) return say(`No Excel file in the Litho folder has ${j.quotation} in its name. Choose the file below.`, 'warn');
+  const books = await inTab('https://docs.google.com/robots.txt', files.map(f => [downloadSheet, `/spreadsheets/d/${f.id}`]));
+  for (const [i, b] of books.entries()) if (b?.data) sheets.push(...await readBook(await (await fetch(b.data)).arrayBuffer(), files[i].name));
+  chooseLitho(j);
+}
+function chooseLitho(j) {
+  const day = t => Date.parse(String(t ?? '').slice(0, 10)) || Date.now(), found = pickLitho(sheets, { qn: j.quotation, from: day(form.created), to: Date.now(), qty: (form.product?.rows ?? []).map(r => num(r.ofs_qty)), price: j.total ? 0 : j.gsm }); // the costing sheet has only the quoted price of a Litho job, in the GSM row
+  sheets = found.list.map(r => r.sheet); sheet = sheets[0] ?? null; sheets.sure = found.sure;
+}
+$('lithoFile').addEventListener('change', guard(async () => {
+  const f = $('lithoFile').files[0]; if (!f || !form) return;
+  sheets = await readBook(await f.arrayBuffer(), f.name); const all = sheets, j = job.column ?? job; chooseLitho(j);
+  if (!sheets.length) { sheets = all; sheet = all[0] ?? null; } // the user chose the file: every sheet can be chosen
+  if (!sheet) throw new Error('This file has no sheet with litho layers.');
+  review(j);
+}));
+$('lithoSheet').addEventListener('change', () => { sheet = sheets[$('lithoSheet').value]; review(job.column ?? job); });
+function showLitho() {
+  const on = form.values.ofs_segment === LITHO; $('litho').hidden = !on; if (!on) return;
+  const label = s => `${s.name.trim()} · ${s.qty} pcs · ₹${s.quoted} · ${s.dates.length ? new Date(Math.max(...s.dates)).toLocaleDateString('en-GB') : 'no date'} · ${s.file.slice(0, 60)}`;
+  $('lithoSheet').replaceChildren(...sheets.map((s, i) => Object.assign(new Option(label(s), i), { selected: s === sheet })));
+  $('lithoNote').textContent = !sheet ? 'No Excel sheet yet: choose the file.' : sheets.sure || sheets.length === 1 ? `Excel sheet in use (${sheets.length} with this QN).` : `${sheets.length} sheets have this QN and it is not certain which one is right. Check quantity, price and date, and choose.`;
+  $('litho').className = `box ${sheet && (sheets.sure || sheets.length === 1) ? 'match' : 'warn'}`;
+  $('lithoLayers').replaceChildren(...(job.litho?.layers ?? []).map(l => el('li', { textContent: `${l.label}: ${l.length} × ${l.breadth}, ₹${l.price}/kg, wastage ${l.wastage}, ${round(l.kg ?? 0)} kg` })), ...(job.litho ? [el('li', { textContent: `Conversion ₹${job.litho.rate}/kg × ${round(job.litho.kg)} kg = ₹${job.litho.conversion}` })] : []));
+}
 
 // Always read fresh, so prices typed a moment ago are included.
 async function readSheet() {
@@ -98,7 +154,7 @@ $('go').addEventListener('submit', async e => {
 });
 
 async function openJob(j, others = []) {
-  reset(); form = null;
+  reset(); form = null; sheets = []; sheet = null;
   if (!j.link) throw new Error(`Column ${j.quotation} has no link to a form. Add the link in the sheet, or open the form yourself and use "Other ways to load".`);
   if (!HOSTS.includes(j.link.host)) throw new Error(`The link in column ${j.quotation} goes to ${j.link.host}, which is not the quotation site.`);
   const url = `https://${j.link.host}/app/sales-quotation/${encodeURIComponent(j.link.name)}`;
@@ -116,32 +172,40 @@ async function openJob(j, others = []) {
   }
   if (!form) throw new Error(`${j.link.name} did not open. It may not exist, or this login may not see it. ${last}`);
   if (form.inquiry !== 'Offset') throw new Error(`This is a "${form.inquiry}" quotation. Only Offset is supported.`);
+  rightTool();
+  if (form.values.ofs_segment === LITHO) await findLitho(j);
   review(j);
   if (others.length) $('notes').prepend(box(`Using column ${j.quotation}. The sheet also has ${others.join(', ')}.`, 'warn'));
 }
 
 $('file').addEventListener('change', () => { const f = $('file').files[0]; if (f) load(async () => readXlsx(await f.arrayBuffer())); });
 $('job').addEventListener('change', () => { reset(); picked = $('job').value !== ''; if (form && $('job').value !== '') review(jobs[$('job').value]); });
-function review(j, keepSkipped = false) { job = j; confirmed = false; if (!keepSkipped) { skipped = []; started = false; chosen = {}; } lastSaves = null; filled = checked = false; plan = buildPlan(job, form, chosen); show(); }
+function review(j, keepSkipped = false) { job = j; confirmed = false; if (!keepSkipped) { skipped = []; started = false; chosen = {}; } lastSaves = null; filled = checked = false; 
+  if (form.values.ofs_segment === LITHO) job = sheet ? lithoJob(sheet, j.column ?? j, form) : j;
+  if (job.litho) job.column = j.column ?? j; // the column of the Google sheet, to start again from
+  plan = buildPlan(job, form, chosen); plan.layers = []; if (job.litho) Object.assign(plan, planLayers(job, form.layers ?? [])); show(); }
 
 $('read').addEventListener('click', guard(async () => {
   reset(); say('Reading…');
   const chosen = picked && !form; picked = false; tabId = 0;
   form = await inPage(readForm);
   if (form.inquiry !== 'Offset') throw new Error(`This is a "${form.inquiry}" quotation. Only Offset is supported.`);
+  rightTool();
   const mine = jobsFor(jobs, form), final = mine.length ? finalJob(mine, form.values.mis_remarks) : null;
   if (mine.length) {
     list(mine, final ? '' : `${mine.length} columns belong to this quotation: choose one`);
     if (final) $('job').value = jobs.indexOf(final);
   } else if (!chosen) list(jobs, 'Search above, then choose');
   if ($('job').value === '') return say(mine.length ? `${form.name}: ${mine.length} columns in the sheet belong to it, so the final one is not certain. Choose the right one above.` : `${form.name} is not linked in the sheet. Search for its column above.`, 'warn');
+  if (form.values.ofs_segment === LITHO && !sheet) await findLitho(jobs[$('job').value]);
   review(jobs[$('job').value]);
 }));
 
 function show() {
-  const open = FILLABLE.includes(form.status), mine = jobsFor(jobs, form), right = mine.includes(job);
+  const open = FILLABLE.includes(form.status), mine = jobsFor(jobs, form), right = mine.includes(job.column ?? job);
   say(`${form.name} · ${form.status}${open ? '' : ' · compare only, filling is off for this status'}`, open ? '' : 'warn');
-  $('notes').replaceChildren(...plan.warnings.map(w => box(w, 'warn')));
+  $('notes').replaceChildren(...[...(plan.problems ?? []), ...plan.warnings].map(w => box(w, 'warn')));
+  showLitho();
   $('rows').replaceChildren(...[...plan.fields, ...plan.rows].map(r => {
     r.now = r.table ? r.now : form.values[r.field];
     const same = sameValue(r.now, r.value), locked = !r.table && form.locked?.includes(r.field);
@@ -197,6 +261,7 @@ const PRODUCT = { ofs_mis_qty: 'MIS Qty', ofs_pasting_type: 'Pasting Type', ofs_
 let filled = false, checked = false, lastSaves = null, working = false, started = false;
 function steps() {
   const list = [];
+  if (plan.layers.length) list.push({ id: 'layers', done: plan.layers.every(l => l.done), text: `${plan.layers.length} layer popups: ${plan.layers.map(l => `${l.done ? '✓ ' : ''}${l.label}`).join(', ')} (standard size, price per kg, wastage).` });
   const row = p => form.product?.rows?.find(r => r.name === p.sid) ?? form.product?.values, was = (p, k, v) => { const x = row(p)?.[k]; return !p.done && x && x !== '0' && !sameValue(x, v) ? ` (now ${x})` : ''; };
   const short = p => Object.entries(p.values).filter(([k]) => k !== 'ofs_unit_price_mis').map(([k, v]) => `${PRODUCT[k]} ${v}${was(p, k, v)}`).join(', ');
   if (plan.products.length) list.push({ id: 'product', done: plan.products.every(p => p.done), text: plan.products.length === 1 ? `Product popup: ${short(plan.products[0])}.`
@@ -216,14 +281,14 @@ function showSteps() {
   $('fill').textContent = !next ? '✓ All steps are done' : confirmed ? 'Press again: unsaved changes will be lost' : started ? 'Continue' : 'Fill everything';
   $('fill').className = confirmed ? 'again' : '';
   $('unsaved').replaceChildren(...(form.dirty && !filled ? [box(confirmed ? 'The form has unsaved changes. Filling reloads the form and loses them. Press the orange button to go on, or save the form first.' : 'This form already has unsaved changes.', 'warn')] : []));
-  $('skip').hidden = !next || !(['product', 'other'].includes(next.id) || (next.id === 'check' && !form.dirty && started)); // a saved total that differs can be accepted
+  $('skip').hidden = !next || !(['layers', 'product', 'other'].includes(next.id) || (next.id === 'check' && !form.dirty && started)); // a saved total that differs can be accepted
 }
 $('skip').addEventListener('click', () => { const next = nextStep(); if (next && !working) { skipped.push(next.id); say(''); check(); } });
 
 async function reread(mine, wait) {
   await pause(wait);
   const [again] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: readForm }).catch(() => []);
-  if (job !== mine) return false;
+  if (!sameJob(mine)) return false;
   if (again?.result?.name !== form.name) { say('The quotation page did not answer. Wait until it is loaded, then press Continue.', 'bad'); return false; }
   // What the user typed or ticked in the list is kept.
   const key = r => (r.table ? `${r.table}/${r.name}` : r.field), edits = new Map([...plan.fields, ...plan.rows].filter(r => r.input.value !== String(r.value) || r.touched).map(r => [key(r), [r.input.value, r.tick.checked]]));
@@ -237,12 +302,24 @@ async function watchUnsaved(mine) {
   while (confirmed && job === mine) {
     await pause(1500);
     const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
-    if (!confirmed || working || job !== mine || out?.result?.name !== form.name) return;
+    if (!confirmed || working || !sameJob(mine) || out?.result?.name !== form.name) return;
     if (!out.result.dirty) { await reread(mine, 500); return; }
   }
 }
 
 // Each step returns true when the next one may start.
+async function doLayers() {
+  const mine = job, tries = {};
+  for (let l; (l = plan.layers.find(x => !x.done));) {
+    if ((tries[l.name] = (tries[l.name] ?? 0) + 1) > 2) { say(`${l.name} ${l.label} did not keep all the new values. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
+    say(`Filling and saving the layer popup ${plan.layers.indexOf(l) + 1} of ${plan.layers.length}: ${l.label}…`);
+    const { saved, failed } = await inPage(fillProduct, [form.name, l.name, l.values, 0, true]);
+    if (!saved) { if (await reread(mine, 500)) say(`The popup of ${l.name} ${l.label} was not saved: ${failed.join('; ')}. Correct it and press the popup's Save yourself, then press Continue.`, 'bad'); return false; }
+    if (!await reread(mine, 2000)) return false;
+  }
+  return true;
+}
+
 async function doProduct() {
   const mine = job, tries = {};
   for (let p; (p = plan.products.find(x => !x.done));) {
@@ -274,7 +351,7 @@ const reviewed = f => { const r = plan.fields.find(x => x.field === f); return r
 const reviewedRow = r => (r.tick.checked ? r.input.value : r.now);
 
 function check() {
-  const errors = validate(job, plan, reviewed, reviewedRow);
+  const errors = validate(job, plan, reviewed, reviewedRow); if (plan.blocked) errors.unshift(plan.blocked);
   // A blank split value is only a problem while the split does not add up.
   for (const r of plan.fields) r.row.className = r.ask && r.input.value === '' && (r.ask !== 'split' || errors.length) ? 'ask' : '';
   for (const r of plan.rows) r.row.className = r.ask && r.input.value === '' ? 'ask' : '';
@@ -287,7 +364,7 @@ function check() {
 }
 $('sure').addEventListener('change', check);
 
-const rounded = c => (Math.abs(c.diff) >= 1 ? `. The form is ₹${Math.abs(c.diff)} ${c.diff > 0 ? 'more' : 'less'} than the sheet: rounding.` : '');
+const rounded = c => (c.why ? `. ${c.why}` : Math.abs(c.diff) >= 1 ? `. The form is ₹${Math.abs(c.diff)} ${c.diff > 0 ? 'more' : 'less'} than the sheet: rounding.` : '');
 function totals() {
   const c = checkTotal(job, form), rs = n => `₹${n.toLocaleString('en-IN')}`, where = c.saved ? 'form' : 'form (parts added up, not saved yet)';
   const show = filled || !FILLABLE.includes(form.status); // before filling, a difference is expected
@@ -296,6 +373,7 @@ function totals() {
     : box(`✗ Total does not match. Sheet ${rs(c.sheet)}, ${where} ${rs(c.form)}: ${c.diff > 0 ? 'more' : 'less'} by ${rs(Math.abs(c.diff))}.${c.wrong.length ? ` Different: ${c.wrong.map(w => `${w.label} (${w.diff > 0 ? '+' : ''}${w.diff})`).join(', ')}.` : ''}`, 'bad'));
   $('totals').replaceChildren(...compareTotals(job, form).map(t => el('tr', { className: t.ok ? '' : t.note ? 'known' : 'diff' },
     el('td', {}, t.label, el('small', { textContent: t.note })), el('td', { className: 'n', textContent: t.sheet.toLocaleString('en-IN') }), el('td', { className: 'n', textContent: t.form.toLocaleString('en-IN') }))));
+  $('weight').replaceChildren(...(job.litho && show ? lithoChecks(job, form).map(t => box(t, 'bad')) : []));
   $('manual').replaceChildren(...(plan.manual.length ? [el('h2', { textContent: 'By hand' }), ...plan.manual.map(m => box(m, 'warn'))] : []));
   $('result').hidden = false;
 }
@@ -305,10 +383,10 @@ $('fill').addEventListener('click', guard(async () => {
   if (!started && !confirmed && !await reread(job, 0)) return; // what the user changed on the form since it was opened
   const next = nextStep();
   if (!next) return;
-  if (['product', 'other'].includes(next.id) && form.dirty && !confirmed) { confirmed = true; log.push(`${new Date().toISOString()} Unsaved changes: asked to press again`); check(); watchUnsaved(job); return; }
+  if (['layers', 'product', 'other'].includes(next.id) && form.dirty && !confirmed) { confirmed = true; log.push(`${new Date().toISOString()} Unsaved changes: asked to press again`); check(); watchUnsaved(job); return; }
   confirmed = false; working = started = true; check();
   try {
-    for (let s = next; s; s = nextStep()) if (!await ({ product: doProduct, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
+    for (let s = next; s; s = nextStep()) if (!await ({ layers: doLayers, product: doProduct, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
   } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); }
 }));
 
@@ -379,7 +457,7 @@ async function watchSave(mine) {
   const name = form.name, id = ++watching;
   for (let i = 0; i < 600; i++) { // up to 20 minutes
     await pause(2000);
-    if (id !== watching || job !== mine || form?.name !== name || checked) return;
+    if (id !== watching || !sameJob(mine) || form?.name !== name || checked) return;
     const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
     if (!out?.result || out.result.name !== name) return;
     if (!out.result.dirty && !working) { working = true; try { await pause(1500); if (await doCheck() && checked) await doPrice(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); } return; }

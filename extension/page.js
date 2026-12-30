@@ -30,7 +30,12 @@ async function readForm() {
     await new Promise(ok => { window.frappe.model.with_doctype('Offset Sales Inquiry Details', ok); setTimeout(ok, 5000); }); // only loads the field list
     product.types = String(window.frappe.get_meta('Offset Sales Inquiry Details')?.fields.find(x => x.fieldname === 'ofs_pasting_type')?.options ?? '').split('\n').map(x => x.trim()).filter(Boolean);
   } catch { /* no access: the popup can still be filled */ }
-  return { host: location.host, product, locked, name: f.doc.name, status: f.doc.status, inquiry: f.doc.inquiry_type, dirty: f.is_dirty(), values,
+  // Litho: one record per layer, also shown in a table of its own.
+  let layers;
+  if (f.doc.ofs_segment === 'Litho Laminated Carton') layers = (await window.frappe.db.get_list('Offset Litho Laminated Carton Detail', { filters: { ofs_sales_quotation: f.doc.name }, order_by: 'name asc', limit: 60,
+    fields: ['name', 'ofs_product_component', 'ofs_merged', 'ofs_merged_components', 'ofs_gsm', 'ofs_actual_sheet_qty', 'ofs_wastage_sheet_qty', 'ofs_sheet_length', 'ofs_sheet_breadth', 'ofs_standard_sheet_length', 'ofs_standard_sheet_breadth', 'ofs_paper_price_per_kg', 'ofs_total_kg', 'ofs_total_paper_cost'] }))
+    .map(r => ({ name: r.name, component: r.ofs_product_component, merged: !!r.ofs_merged, lead: !!String(r.ofs_merged_components ?? '').trim(), process: '', gsm: r.ofs_gsm || 0, sheets: r.ofs_actual_sheet_qty || 0, wastage: r.ofs_wastage_sheet_qty || 0, length: r.ofs_sheet_length || 0, breadth: r.ofs_sheet_breadth || 0, stdLength: r.ofs_standard_sheet_length || 0, stdBreadth: r.ofs_standard_sheet_breadth || 0, price: r.ofs_paper_price_per_kg || 0, kg: r.ofs_total_kg || 0, total: r.ofs_total_paper_cost || 0 }));
+  return { host: location.host, created: f.doc.creation, product, layers, locked, name: f.doc.name, status: f.doc.status, inquiry: f.doc.inquiry_type, dirty: f.is_dirty(), values,
     surface, other: rows('ofs_other_process'),
     products: [...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-cell')].map(c => c.textContent.trim()).filter(Boolean) };
 }
@@ -110,7 +115,9 @@ async function fillOther(name, rows) {
 
 // Opens the product popup (double-click on the row), types the values and presses the popup's Save, but only when every value and the
 // total pasting cost are right. The form then reloads.
-async function fillProduct(name, sid, values, pastingCost) {
+// layer: the row is a layer of a Litho job (LL-...), which has its own popup.
+async function fillProduct(name, sid, values, pastingCost, layer) {
+  const KEY = layer ? 'll_name' : 'sid_name', NEEDS = layer ? ['ofs_standard_sheet_length', 'ofs_paper_price_per_kg'] : ['ofs_pasting_price', 'ofs_unit_price_mis'], what = layer ? 'layer' : 'product';
   const f = window.cur_frm, wait = ms => new Promise(r => setTimeout(r, ms));
   if (!f || f.doctype !== 'Sales Quotation' || f.doc.name !== name) return { error: 'The page changed. Open the quotation again.' };
   if (!['Pending', 'Layout Set', 'Sent to MIS', 'Sent to MIS for Revision'].includes(f.doc.status)) return { error: `Status is "${f.doc.status}", so nothing was filled.` };
@@ -123,10 +130,10 @@ async function fillProduct(name, sid, values, pastingCost) {
     if (view) view.scrollTop = view.scrollTop + view.clientHeight >= view.scrollHeight - 1 ? 0 : view.scrollTop + view.clientHeight;
     await wait(250); row = find();
   }
-  if (!row) return { error: `The product row ${sid} did not appear in the table. Scroll the table to the left until its SID shows, and press Continue.` };
-  const ready = () => window.cur_dialog?.fields_dict?.ofs_pasting_price && window.cur_dialog.fields_dict.ofs_unit_price_mis && window.cur_dialog.$wrapper?.is(':visible');
-  const other = ready() && window.cur_dialog.get_value('sid_name');
-  if (other && other !== sid) return { error: `The popup of another product (${other}) is open. Save or close it, then press Continue.` };
+  if (!row) return { error: `The ${what} row ${sid} did not appear in the table. Scroll the table to the left until its SID shows, and press Continue.` };
+  const ready = () => NEEDS.every(k => window.cur_dialog?.fields_dict?.[k]) && window.cur_dialog.$wrapper?.is(':visible');
+  const other = ready() && window.cur_dialog.get_value(KEY);
+  if (other && other !== sid) return { error: `The popup of another row (${other}) is open. Save or close it, then press Continue.` };
   if (!ready()) {
     row.scrollIntoView({ block: 'center' });
     // The row must be selected first, as with a real mouse. Without that the form opens a blank popup that belongs to no product.
@@ -136,7 +143,7 @@ async function fillProduct(name, sid, values, pastingCost) {
       await wait(60);
     }
     for (let i = 0; i < 50 && !ready(); i++) await wait(200);
-    if (!ready()) return { error: 'The product popup did not open. Double-click the product row, then press the button again.' };
+    if (!ready()) return { error: `The ${what} popup did not open. Double-click the row of ${sid}, then press the button again.` };
   }
   // The popup opens empty and loads its values a moment later. Typing before that would be overwritten, so wait until it is
   // loaded and nothing has changed for a second.
@@ -144,10 +151,10 @@ async function fillProduct(name, sid, values, pastingCost) {
   let last = '', calm = 0;
   for (let i = 0; i < 80 && calm < 5; i++) {
     await wait(200);
-    const now = state(), loaded = d.get_value('sid_name') === sid && d.get_value('ofs_product_name') && !(window.frappe.request?.ajax_count > 0);
+    const now = state(), loaded = d.get_value(KEY) === sid && (layer ? d.get_value('ofs_product_component') : d.get_value('ofs_product_name')) && !(window.frappe.request?.ajax_count > 0);
     calm = loaded && now === last ? calm + 1 : 0; last = now;
   }
-  if (calm < 5) { d.hide(); return { error: `The product popup did not load ${sid}, so nothing was typed. Double-click the product row yourself, then press the button again.` }; }
+  if (calm < 5) { d.hide(); return { error: `The ${what} popup did not load ${sid}, so nothing was typed. Double-click its row yourself, then press the button again.` }; }
   const editable = k => d.fields_dict[k] && !d.fields_dict[k].df.read_only && d.fields_dict[k].disp_status !== 'Read';
   const same = (a, b) => (typeof b === 'string' ? String(a ?? '') === b : Math.abs(Number(a || 0) - b) < 0.0005);
   const wrong = () => Object.entries(values).filter(([k, v]) => !same(d.get_value(k), v));
@@ -199,4 +206,19 @@ async function downloadSheet(path) {
   return { data: await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); }) };
 }
 
-if (typeof module !== 'undefined') module.exports = { saveForm, readForm, fillForm, fillProduct, fillOther };
+// The names and ids of everything in a Google Drive folder and its subfolders. Runs in a small Drive page, with the user's own login.
+async function listFolder(id) {
+  // Read as text: this page does not allow parsing HTML (Trusted Types).
+  const plain = t => t.replace(/&(?:#x([\da-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi, (_, h, d, n) => (n ? { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[n.toLowerCase()] : String.fromCodePoint(h ? parseInt(h, 16) : +d)));
+  const read = async x => {
+    const res = await fetch('/embeddedfolderview?id=' + encodeURIComponent(x), { cache: 'no-store' }); if (!res.ok) throw new Error(res.status);
+    return (await res.text()).split(/\bid="entry-/).slice(1).map(p => ({ id: /^[\w-]+/.exec(p)?.[0] ?? '', name: plain(/class="flip-entry-title"[^>]*>([^<]*)</.exec(p)?.[1] ?? ''), folder: /href="[^"]*\/folders\//.test(p) }));
+  };
+  try {
+    const top = await read(id), inner = await Promise.all(top.filter(e => e.folder).slice(0, 30).map(e => read(e.id).catch(() => [])));
+    const files = [...top, ...inner.flat()].filter(e => !e.folder && /\.xls[xm]$/i.test(e.name) && !e.name.startsWith('~$')).map(({ id, name }) => ({ id, name }));
+    return files.length ? { files } : { error: 'No Excel files were found in the Litho folder on Google Drive. Check the folder link in Settings.' };
+  } catch { return { error: 'The Litho folder on Google Drive could not be read. Check the folder link in Settings, and that this Google account may open it.' }; }
+}
+
+if (typeof module !== 'undefined') module.exports = { listFolder, saveForm, readForm, fillForm, fillProduct, fillOther };

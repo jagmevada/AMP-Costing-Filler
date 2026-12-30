@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>AMP Costing Filler</title>
+<title>AMP costing</title>
 <style>
   :root { color-scheme: light dark; --line: light-dark(#d5d8dd, #444); --warn: light-dark(#fff3d6, #4a3b10); --bad: light-dark(#fde2e2, #552222); --ok: light-dark(#1b7f3b, #6fd38f); }
   body { font: 13px/1.45 system-ui, sans-serif; margin: 12px; }
@@ -16,7 +16,7 @@
   small { opacity: .75; display: block; } tr.ask { background: var(--warn); } tr.diff { background: var(--bad); } tr.known { background: var(--warn); }
   .box { padding: 6px 8px; margin: 6px 0; border-radius: 4px; } .warn { background: var(--warn); } .bad { background: var(--bad); } .good { color: var(--ok); } #checkpoint .box { font-weight: 600; } .match { background: light-dark(#dff5e4, #1d4028); }
 </style>
-<h1>AMP Costing Filler</h1>
+<h1 id="tool">AMP costing</h1>
 <form id="go">
   <label for="qn">Quotation number</label>
   <div class="line"><input id="qn" placeholder="2628 or 2863 - R" autocomplete="off" required><button id="open">Open form</button></div>
@@ -24,6 +24,8 @@
 <details id="settings"><summary>Settings</summary>
   <label for="link">Costing Google Sheet link</label>
   <div class="line"><input id="link" type="url" placeholder="https://docs.google.com/spreadsheets/d/…"><button id="save">Save</button></div>
+  <div id="folderBox"><label for="folder">Google Drive folder with the Litho Excel files</label>
+  <div class="line"><input id="folder" type="url" placeholder="https://drive.google.com/drive/folders/…"><button id="saveFolder">Save</button></div></div>
 </details>
 <details id="other"><summary>Other ways to load</summary>
   <label for="file">Excel file (.xlsx)</label> <input type="file" id="file" accept=".xlsx">
@@ -38,6 +40,12 @@
 <div id="choices"></div>
 <div id="review" hidden>
   <h2>Review what will be filled</h2>
+  <div id="litho" hidden>
+    <div id="lithoNote" role="status"></div>
+    <label for="lithoSheet">Sheet</label> <select id="lithoSheet"></select>
+    <ul id="lithoLayers"></ul>
+    <label for="lithoFile">Another Excel file</label> <input type="file" id="lithoFile" accept=".xlsx">
+  </div>
   <div id="notes"></div>
   <div id="manual"></div>
   <fieldset id="pasting" hidden></fieldset>
@@ -45,6 +53,7 @@
   <div id="unsaved" role="status"></div>
   <button id="fill">Fill</button> <button id="skip">Skip this step</button>
   <div id="checkpoint" role="status"></div>
+  <div id="weight" role="alert"></div>
   <div id="errors" role="alert"></div>
   <label id="mismatch" hidden><input type="checkbox" id="sure"> I checked that this is the right quotation</label>
   <h2>Costing values</h2>
@@ -60,6 +69,7 @@
 <button id="report">Save debug report</button>
 <script src="xlsx.js"></script>
 <script src="mapping.js"></script>
+<script src="litho.js"></script>
 <script src="page.js"></script>
 <script src="report.js"></script>
 <script src="sidepanel.js"></script>

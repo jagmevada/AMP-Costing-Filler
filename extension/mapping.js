@@ -5,6 +5,7 @@ const PANTONE_PLATE = 2000;                                        // usual Rs p
 const PAPER = [[/FBB\s*-?\s*(?:NR?|NATURAL)\b/i, 'FBB - Natural (FN)'], [/FBB\s*-?\s*(?:W|WHITE)\b/i, 'FBB - White (FW)'],
   [/ART\s*(?:PAPER|PAER|CARD)/i, 'Art Card / Art paper'], [/MAPLIT/i, 'Maplitho - Uncoated'],
   [/\bGB\b|GREY\s*BACK/i, 'Grey Back Duplex (GB)'], [/\bWB\b|WHITE\s*BACK/i, 'White back duplex (WB)']];
+const LITHO = 'Litho Laminated Carton'; // costed from its own Excel file, see litho.js
 const SEGMENTS = ['Mono Carton', 'Insert / Flyer / Leaflet']; // the others (litho, rigid, books) are costed on other parts of the form
 
 const num = s => { const n = parseFloat(String(s ?? '').replace(/[₹,\s]/g, '')); return Number.isFinite(n) ? n : 0; };
@@ -12,6 +13,7 @@ const round = (n, d = 2) => Number(n.toFixed(d));
 const near = (a, b, tol = 1) => Math.abs(a - b) <= tol;
 const GSM_TOL = 6; // percent the paper used may differ from the GSM sales asked for, such as 400 for 380; above it the user confirms
 const TOTAL_TOL = 2; // rupees the form's total may differ from the sheet: piece prices and weights are rounded there
+const LITHO_SIZE = 0.001; // see compareTotals
 // Pasting may differ 0.05% more: 10002 printed pieces are charged where the sheet has 10000. The user is told.
 const pastingRounding = (sheet, onForm) => (near(sheet, onForm, Math.max(TOTAL_TOL, sheet * 0.0005)) ? Math.abs(sheet - onForm) : 0);
 
@@ -597,18 +599,20 @@ function buildPlan(job, form, chosen = {}) {
   // The size on the form stays when it is the one in the text or the Paper Width x Length the sheet calculates with.
   const isForm = c => !!c?.[0] && near(Math.min(...c), Math.min(num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)), 0.01) && near(Math.max(...c), Math.max(num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)), 0.01);
   const same = isForm(job.cut) || isForm(job.size);
-  const cut = same ? [num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)] : job.cut;
+  const litho = job.litho, cut = litho ? job.size : same ? [num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)] : job.cut; // Litho: the paper is in the layers, see planLayers
   if (!cut) warnings.push('Could not read "Sheet & UPS" (expected like "22 X 32 - 6 UPS ___ 7500 + 500 SHEETS").');
   // The product row holds the GSM the sales person asked for; this one is the paper actually printed, as in the sheet, and the paper
   // cost follows it. It must be within GSM_TOL of what sales asked for, otherwise the user has to confirm it.
   const inquiry = (form.product?.rows ?? [form.product?.values]).map(r => num(r?.ofs_gsm_micron)).filter(Boolean); // with several products, the one furthest off counts
-  const asked = inquiry.sort((a, b) => Math.abs(job.gsm - b) - Math.abs(job.gsm - a))[0] || num(v.ofs_gsm_micron), gsmFar = asked > 0 && Math.abs(job.gsm - asked) > asked * GSM_TOL / 100 + 1e-9;
-  add('ofs_gsm_micron', 'GSM / Micron', job.gsm, !asked ? '' : gsmFar ? `sales asked for ${asked}: more than ${GSM_TOL}% apart, tick to confirm` : `actual paper; sales asked for ${asked}, within ${GSM_TOL}%`, false, gsmFar);
+  const asked = inquiry.sort((a, b) => Math.abs(job.gsm - b) - Math.abs(job.gsm - a))[0] || num(v.ofs_gsm_micron), gsmFar = !litho && asked > 0 && Math.abs(job.gsm - asked) > asked * GSM_TOL / 100 + 1e-9;
+  if (litho) add('ofs_conversion_cost_kg', 'Conversion Cost / Kg', litho.rate, `with ${litho.profit}% profit`);
+  else add('ofs_gsm_micron', 'GSM / Micron', job.gsm, !asked ? '' : gsmFar ? `sales asked for ${asked}: more than ${GSM_TOL}% apart, tick to confirm` : `actual paper; sales asked for ${asked}, within ${GSM_TOL}%`, false, gsmFar);
   if (gsmFar) warnings.push(`GSM ${job.gsm} in the sheet is more than ${GSM_TOL}% from the ${asked} the sales person asked for (allowed ${round(asked * (1 - GSM_TOL / 100), 1)} to ${round(asked * (1 + GSM_TOL / 100), 1)}). Check with sales, and tick GSM below only if it is right.`);
   const paper = PAPER.find(([re]) => re.test(job.processes))?.[1];
-  if (paper) fromInquiry('ofs_paper_material', 'Paper Material', paper);
+  if (litho) { /* on the layers */ }
+  else if (paper) fromInquiry('ofs_paper_material', 'Paper Material', paper);
   else if (!v.ofs_paper_material) warnings.push('Paper material not recognised in "Processes". Choose it on the form.');
-  if (cut) {
+  if (cut && !litho) {
     fromInquiry('ofs_sheet_length', 'Sheet Size Length', cut[0]);
     fromInquiry('ofs_sheet_breadth', 'Sheet Size Breadth', cut[1]);
     add('ofs_actual_sheet_qty', 'Actual Sheet Qty', job.actual);
@@ -622,7 +626,7 @@ function buildPlan(job, form, chosen = {}) {
     if (!size && job.paperTotal) warnings.push(`No standard size gives the sheet's paper cost ₹${round(job.paperTotal + job.paperOther)}. Check the standard size.`);
     if (job.actual + job.wastage !== job.sheets) warnings.push(`"Sheet & UPS" gives ${job.actual + job.wastage} sheets but "No. Of Sheet" is ${job.sheets}.`);
   }
-  add('ofs_paper_price_per_kg', 'Paper Price / Kg', job.paperRate);
+  if (!litho) add('ofs_paper_price_per_kg', 'Paper Price / Kg', job.paperRate);
   if (job.spelled?.length) warnings.push(`Spelling in Processes: read ${job.spelled.join(', ')}.`);
   const textGsm = num(/(\d+)\s*GSM/i.exec(job.processes)?.[1]);
   if (textGsm && textGsm !== job.gsm) warnings.push(`GSM row says ${job.gsm} but "Processes" says ${textGsm}. Using ${job.gsm}.`);
@@ -762,8 +766,10 @@ function buildPlan(job, form, chosen = {}) {
   // "35000*7": pieces of the products x a small rate is tape, making or another work, not transport.
   const made = (form.product?.rows ?? [form.product?.values]).map(r => num(r?.ofs_no_of_ups) * job.actual).filter(Boolean), sums = made.length <= 12 ? made.reduce((l, q) => [...l, ...l.map(x => x + q)], [0]).slice(1) : [];
   const byPiece = k => pastes && addends(open(parseFormula(job.f[k]))).every(n => { const c = n && pieceTerm(n); return c && c.rate <= 10 && c.qty >= 1000 && Math.abs(c.qty - kg) > kg * 0.12 && sums.some(q => near(q, c.qty, c.qty * 0.02)); });
-  let transport = '', work = ''; const l1 = load('other1'), l2 = load('other2');
-  if (job.other1 && job.other2) { transport = l1 === l2 ? (works.length ? 'other1' : 'other2') : l1 > l2 ? 'other1' : 'other2'; work = transport === 'other1' ? 'other2' : 'other1'; }
+  let transport = '', work = ''; // Litho: lithoJob has put them in this order
+ const l1 = load('other1'), l2 = load('other2');
+  if (litho) { transport = job.other1 ? 'other1' : ''; work = job.other2 ? 'other2' : ''; }
+  else if (job.other1 && job.other2) { transport = l1 === l2 ? (works.length ? 'other1' : 'other2') : l1 > l2 ? 'other1' : 'other2'; work = transport === 'other1' ? 'other2' : 'other1'; }
   else if (job.other1 || job.other2) { const only = job.other1 ? 'other1' : 'other2', score = job.other1 ? l1 : l2, named = /WINDOW|BLANKET|BAG|ENVELOPE|BACK TO BACK|SCREEN/i.test(job.processes) || !/TRANS/i.test(job.processes); if (works.length ? score <= 0 && (named || score < 0) : pastes && score < 0 || byPiece(only)) work = only; else transport = only; }
   add('ofs_forwarding', 'Forwarding (D)', transport ? job[transport] : 0, transport === 'other2' ? 'Other Charges (2): please check' : 'Other Charges (1)');
   // Tape is pieces x rate and part of the pasting price; Blanket Cut gets only the fixed amount beside it.
@@ -837,6 +843,10 @@ function buildPlan(job, form, chosen = {}) {
       warnings.push(`Note: ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss" in the sales inquiry.`);
   }
   if (workAmount && works.length === 1) place(works, workAmount, 'Other Charges');
+  if (litho) { // the notes in the Excel sheet say which amount belongs to which row
+    for (const o of litho.other) { const r = form.other.find(x => x.name === o.name); if (r && !near(num(r.cost), o.value)) other.push({ ...o, now: num(r.cost) }); }
+    for (const a of litho.lost) manual.push(`₹${round(a.value)} (${a.note}): the form has no row for it. Enter it where it belongs.`);
+  }
   if (!punching) { const folds = rowsOf(/fold/i); place(folds.length ? folds : rowsOf(/cutting/i), job.punching, 'Folding / Cutting'); }
   if (job.coating) warnings.push(`Coating/Drip-off ₹${job.coating} was not in any sample, so it is not filled.`);
   // The product popup. Total Pasting Cost and Total Price are calculated there. Extra work without a row of its own (two-way tape, thread) is part of the pasting price.
@@ -885,7 +895,8 @@ function pullGuess(job) {
 function validate(job, plan, get, rowValue = r => r.value) {
   const errors = [], sum = (...f) => f.reduce((t, x) => t + num(get(x)), 0);
   const segment = get('ofs_segment');
-  if (segment && !SEGMENTS.includes(segment)) errors.push(`"${segment}" quotations are costed on a different part of the form. Filling is not supported yet.`);
+  if (segment === LITHO && !job.litho) errors.push('This is a Litho job: choose its Excel sheet above.');
+  else if (segment && !SEGMENTS.includes(segment) && segment !== LITHO) errors.push(`"${segment}" quotations are costed on a different part of the form. Filling is not supported yet.`);
   if (plan.gsmFar && !near(num(get('ofs_gsm_micron')), job.gsm, 0.01)) errors.push(`GSM ${job.gsm} is more than ${GSM_TOL}% from the ${plan.asked} sales asked for. Tick GSM to confirm it.`);
   if (plan.askPasting?.guessed) errors.push('Check the pasting prices in the yellow box above, then press "Prices are right" there.');
   else if (plan.askPasting?.lines.some(x => x.price === null || !x.qty || (x.price > 0 && !x.type))) errors.push('Enter the quantity, type and pasting price of every product in the yellow box above (price 0 when it is not pasted).');
@@ -910,27 +921,31 @@ function compareTotals(job, form) {
   const v = form.values, s = (rows, re) => rows.filter(r => !re || re.test(r.process)).reduce((t, r) => t + num(r.total), 0);
   const printing = num(v.ofs_front_printing_total_cost) + num(v.ofs_back_printing_total_cost), uvInLami = readPrinting(job, sidProcesses(form)).uv && !(job.plate > 0 && !job.pulling);
   const UV = /foil|spot|scodix|cold seal/i, CUT = /fold|cutting/i, uvForm = s(form.other, UV);
-  const block = num(v.ofs_emboss_cost) + num(v.ofs_foil_block_cost), rest = job.block - block, inUv = rest > 1 && (!block || near(uvForm, job.foil + job.spot + rest)) ? rest : 0; // a block price, or one of two, can be in the Spot UV row
-  const pasted = (form.product?.rows ?? [form.product?.values]).reduce((t, r) => t + num(r?.ofs_total_pasting_cost), 0), worked = num(v.ofs_packing_and_forwarding) + num(v.ofs_forwarding) + s(form.other.filter(r => !UV.test(r.process) && !CUT.test(r.process))), more = pasted - job.pasting;
+  const block = num(v.ofs_emboss_cost) + num(v.ofs_foil_block_cost), rest = job.litho ? 0 : job.block - block, inUv = rest > 1 && (!block || near(uvForm, job.foil + job.spot + rest)) ? rest : 0; // a block price, or one of two, can be in the Spot UV row
+  const pasted = (form.product?.rows ?? [form.product?.values]).reduce((t, r) => t + num(r?.ofs_total_pasting_cost), 0), worked = num(v.ofs_packing_and_forwarding) + num(v.ofs_forwarding) + (job.litho ? 0 : s(form.other.filter(r => !UV.test(r.process) && !CUT.test(r.process)))), more = pasted - job.pasting;
   const extra = more > 1 && near(worked + more, job.pf + job.other1 + job.other2, TOTAL_TOL) ? more : [job.other1, job.other2].find(x => x && near(more, x, TOTAL_TOL)) ?? 0; // extra work (tape, making) can be in the pasting price
   const totals = [
-    ['Paper (with other paper charges)', job.paperTotal + job.paperOther, num(v.ofs_total_paper_cost)],
+    job.litho ? ['Litho layers + conversion', job.litho.cost, s((form.layers ?? []).filter(l => !l.merged)) + num(v.ofs_total_conversion_cost)] : ['Paper (with other paper charges)', job.paperTotal + job.paperOther, num(v.ofs_total_paper_cost)],
     ...(uvInLami ? [['Printing + lamination (UV rate is in the lamination cell)', job.plate + job.pulling + job.lamiTotal, printing + s(form.surface)]]
       : [['Printing (plates + pulling)', job.plate + job.pulling, printing], ['Lamination', job.lamiTotal, s(form.surface)]]),
-    [inUv ? 'Foil + Spot UV + Block' : 'Foil + Spot UV', job.foil + job.spot + inUv, uvForm],
-    ['Punching / Folding / Cutting', job.punching, num(v.ofs_total_punching_cost) + s(form.other, CUT)],
+    ...(job.litho ? [['Other Process rows', job.litho.other.reduce((t, o) => t + o.value, 0), s(form.other)], ['Punching', job.punching, num(v.ofs_total_punching_cost)]]
+      : [[inUv ? 'Foil + Spot UV + Block' : 'Foil + Spot UV', job.foil + job.spot + inUv, uvForm], ['Punching / Folding / Cutting', job.punching, num(v.ofs_total_punching_cost) + s(form.other, CUT)]]),
     ['Die', job.die, num(v.ofs_die_cost)],
     ...(inUv && !block ? [] : [['Emboss / Block', job.block - inUv, block]]),
     ['Packing + Forwarding + other work', job.pf + job.other1 + job.other2 - extra, worked],
     ['Pasting', job.pasting + extra, pasted],
     ['Total Cost (includes pasting)', job.total, num(v.ofs_total_cost)],
   ].map(([label, sheet, onForm]) => ({ label, sheet: round(sheet), form: round(onForm), ok: near(sheet, onForm), note: '' }));
-  const paste = totals.at(-2), rounding = pastingRounding(paste.sheet, paste.form); if (rounding) paste.ok = true;
+  const paste = totals.at(-2), lithoRounding = job.litho?.rounded ?? 0, rounding = pastingRounding(paste.sheet, paste.form) + lithoRounding; if (pastingRounding(paste.sheet, paste.form)) paste.ok = true;
+  if (lithoRounding) totals[0].ok = near(totals[0].sheet, totals[0].form, 1 + lithoRounding); // prices per kg have 2 decimals in BSS
   totals.at(-1).ok = near(totals.at(-1).sheet, totals.at(-1).form, TOTAL_TOL + rounding);
   if (!totals.at(-1).ok && form.dirty) totals.at(-1).note = 'The form updates this when you save, and needs pasting from the product row.';
   // The sheet charges lamination on Paper Width x Length, the form on the cutting size.
-  const lami = totals.find(t => t.label === 'Lamination'), total = totals.at(-1);
-  const formSize = [num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)], area = s => s[0] * s[1];
+  const lami = totals.find(t => /lamination/i.test(t.label)), total = totals.at(-1);
+  const top = job.litho && form.layers?.find(l => l.component === 'Top' && !l.merged), formSize = top ? [top.length, top.breadth] : [num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)], area = s => s[0] * s[1];
+  const over = round(total.form - total.sheet), diffs = totals.slice(0, -1).filter(t => !t.ok);
+  // Litho: BSS laminates the cutting size of the top layer, which often differs a little from the Excel sheet. Up to 0.1% of the total is accepted.
+  if (job.litho && !total.ok && diffs.length && diffs.every(t => t === lami || t === totals[0]) && near(total.sheet, total.form, total.sheet * LITHO_SIZE)) { total.ok = true; total.size = true; total.note = `₹${Math.abs(over)} ${over > 0 ? 'more' : 'less'} (${round(Math.abs(over) / total.sheet * 100, 3)}%): the size is ${formSize.join(' × ')} on the form and ${job.size.join(' × ')} in the Excel sheet. Accepted up to ${LITHO_SIZE * 100}%.`; }
   if (lami && !lami.ok && area(job.size) && near(lami.sheet * area(formSize) / area(job.size), lami.form)) {
     const diff = round(lami.sheet - lami.form);
     lami.note = `Rate is the same. Sheet charges ${job.size.join(' × ')}, form charges the cutting size ${formSize.join(' × ')}.`;
@@ -947,16 +962,17 @@ function unitPrices(form) {
 }
 
 function checkTotal(job, form) {
-  const rows = compareTotals(job, form), parts = rows.slice(0, -1), saved = !form.dirty, tol = TOTAL_TOL + pastingRounding(parts.at(-1).sheet, parts.at(-1).form);
+  const rows = compareTotals(job, form), parts = rows.slice(0, -1), saved = !form.dirty, last = job.litho && form.dirty ? compareTotals(job, { ...form, values: { ...form.values, ofs_total_cost: parts.reduce((t, r) => t + r.form, 0) } }).at(-1) : rows.at(-1), size = last.size ? round(Math.abs(last.form - last.sheet)) + 0.02 : 0;
+  const tol = Math.max(size, TOTAL_TOL + pastingRounding(parts.at(-1).sheet, parts.at(-1).form) + (job.litho?.rounded ?? 0));
   const onForm = round(saved ? num(form.values.ofs_total_cost) : parts.reduce((t, r) => t + r.form, 0)), sheet = round(job.total), diff = round(onForm - sheet);
   const mis = round(job.quoted * job.qty), misForm = num(form.values.ofs_total_cost_mis);
   const pieces = (form.product?.rows ?? []).reduce((t, r) => t + num(r.ofs_mis_qty), 0) || job.qty; // unit prices are rounded to 0.001
   // After a save the total can still hold an old amount of a row that has changed since; the next save would then change it.
   const sum = round(parts.reduce((t, r) => t + r.form, 0)), stale = saved && !!(form.product?.values || form.product?.rows?.length) && near(onForm, sheet, tol) && !near(sum, sheet, tol);
-  return { saved, sheet, form: onForm, diff, sum, stale, ok: near(onForm, sheet, tol) && !stale, wrong: parts.filter(r => !r.ok).map(r => ({ label: r.label, diff: round(r.form - r.sheet) })), mis, misForm, misOk: near(misForm, onForm, 1 + pieces * 0.0005) };
+  return { why: size ? last.note : '', saved, sheet, form: onForm, diff, sum, stale, ok: near(onForm, sheet, tol) && !stale, wrong: parts.filter(r => !r.ok).map(r => ({ label: r.label, diff: round(r.form - r.sheet) })), mis, misForm, misOk: near(misForm, onForm, 1 + pieces * 0.0005) };
 }
 
 const sameValue = (a, b) => (String(a ?? '').trim() === String(b ?? '').trim())
   || (num(a) === num(b) && !/[a-z]/i.test(`${a ?? ''}${b ?? ''}`));
 
-if (typeof module !== 'undefined') module.exports = { compareProcesses, splitBlock, blockRequired, unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue };
+if (typeof module !== 'undefined') module.exports = { compareProcesses, splitBlock, blockRequired, unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue, num, round, near, quoteKey, addends, open, sidProcesses, countRate };
