@@ -23,7 +23,7 @@ async function inPage(func, args = []) {
   return out.result;
 }
 const guard = fn => async () => { try { await fn(); } catch (e) { say(e.message, 'bad'); } };
-const reset = () => { $('review').hidden = $('result').hidden = true; $('choices').replaceChildren(); };
+const reset = () => { $('review').hidden = $('result').hidden = true; $('choices').replaceChildren(); $('sent').replaceChildren(); };
 const pause = ms => new Promise(r => setTimeout(r, ms));
 
 async function load(getSheets, done = '', strict = false) {
@@ -69,7 +69,9 @@ async function readSheet() {
     const [out] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, world: 'MAIN', func: downloadSheet, args: [path] });
     if (!out?.result) throw new Error('Google did not answer. Try again.');
     if (out.result.error) throw new Error(out.result.error);
-    return await readXlsx(await (await fetch(out.result.data)).arrayBuffer());
+    const sheets = await readXlsx(await (await fetch(out.result.data)).arrayBuffer());
+    await chrome.storage.local.set({ reportTo: reportLink(sheets) });
+    return sheets;
   } finally { chrome.tabs.remove(tab.id).catch(() => {}); }
 }
 
@@ -90,7 +92,7 @@ $('go').addEventListener('submit', async e => {
       say(`${found.length} columns have this number. Choose one:`, 'warn');
       $('choices').replaceChildren(...found.map(j => { const b = el('button', { textContent: `${title(j)} · ${j.link?.name ?? 'no link'}` }); b.addEventListener('click', guard(() => openJob(j, others))); return b; }));
     }
-  } catch (err) { say(err.message, 'bad'); }
+  } catch (err) { say(err.message, 'bad'); report(); }
   finally { busy = $('open').disabled = false; }
 });
 
@@ -276,7 +278,7 @@ $('fill').addEventListener('click', guard(async () => {
   confirmed = false; working = started = true; check();
   try {
     for (let s = next; s; s = nextStep()) if (!await ({ product: doProduct, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
-  } finally { working = false; check(); }
+  } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); }
 }));
 
 async function doCosting() {
@@ -345,16 +347,29 @@ async function watchSave(mine) {
     if (id !== watching || job !== mine || form?.name !== name || checked) return;
     const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
     if (!out?.result || out.result.name !== name) return;
-    if (!out.result.dirty && !working) { working = true; try { await pause(1500); if (await doCheck()) await doPrice(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); } return; }
+    if (!out.result.dirty && !working) { working = true; try { await pause(1500); if (await doCheck()) await doPrice(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); } return; }
   }
 }
 
-// Saved to the Downloads folder only; nothing is sent anywhere.
-$('report').addEventListener('click', () => {
-  const report = { version: chrome.runtime?.getManifest?.().version, time: new Date().toISOString(), log, job, form, skipped, filled, saveAttempts: lastSaves, products: plan?.products, other: plan?.other,
+// Sent by itself after every run, see report.js. It never stops or slows the filling.
+const reportNow = (extra = {}) => ({ quotation: job?.quotation ?? $('qn').value, sq: form?.name, ...extra, version: chrome.runtime?.getManifest?.().version, time: new Date().toISOString(), log, job, form, skipped, filled, saveAttempts: lastSaves, products: plan?.products, other: plan?.other,
     review: plan && [...plan.fields, ...plan.rows].map(r => ({ field: r.table ? `${r.table}/${r.label}` : r.field, now: r.now, proposed: r.value, reviewed: r.input?.value, fill: r.tick?.checked, note: r.note })),
-    warnings: plan?.warnings, manual: plan?.manual, errors: plan && validate(job, plan, reviewed, reviewedRow), totals: plan && compareTotals(job, form), checkpoint: plan && checkTotal(job, form) };
-  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 1)], { type: 'application/json' }));
+    warnings: plan?.warnings, manual: plan?.manual, errors: plan && validate(job, plan, reviewed, reviewedRow), totals: plan && compareTotals(job, form), checkpoint: plan && checkTotal(job, form) });
+async function report(extra) {
+  try { return await sendReports(chrome.storage.local, reportNow(extra)); } catch { return null; } // a report must never break the work
+}
+$('problem').addEventListener('click', async () => {
+  $('problem').disabled = true; $('sent').replaceChildren();
+  const r = await report({ problem: true, wrong: $('wrong').value.trim() });
+  $('problem').disabled = false;
+  if (r && !r.waiting) $('wrong').value = '';
+  $('sent').replaceChildren(r && !r.waiting ? box('Report sent. Thank you.', 'match') : box(r ? `Report kept on this PC. ${r.linked ? 'No connection now; it is sent with the next job.' : 'It is sent when the costing sheet has the report link.'}` : 'The report could not be made. Press "Save debug report" instead.', 'warn'));
+});
+chrome.storage && sendReports(chrome.storage.local).catch(() => {}); // what could not be sent last time
+
+// The same report as a file in Downloads.
+$('report').addEventListener('click', () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(reportNow(), null, 1)], { type: 'application/json' }));
   el('a', { href: url, download: `amp-costing-${form?.name ?? 'report'}-${Date.now()}.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 });

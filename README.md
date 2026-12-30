@@ -22,4 +22,7 @@ If your folder came without update.bat, open [update.bat](update.bat), press **D
 3. Press **Fill everything**. It fills the product popups, Other Process and the costing. If the total matches the sheet it saves the form and copies each Unit Price to Unit Price (MIS).
 4. Wait for "All saved", then check the form.
 
-If the total does not match, the form is not saved and the panel shows what differs. If something is wrong, press **Save debug report** and send the file from Downloads privately. It holds customer prices, so never post it here.
+If the total does not match, the form is not saved and the panel shows what differs. If something is wrong, type what went wrong at the bottom of the panel and press **Report a problem**.
+
+## Reports
+When the costing sheet holds the MIS team's report link, a small report of every run (the values read and filled, and the messages) is sent to the MIS team by itself, so that errors can be found. Without that link nothing is sent. **Save debug report** gives the same report as a file. Reports hold customer prices, so never post one here.
