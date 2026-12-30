@@ -12,6 +12,7 @@
   #steps { padding-left: 20px; } #steps li { margin: 4px 0; } #steps li.now { font-weight: 600; } #fill, #open { font-weight: 600; } #fill.again { background: #f59e0b; color: #000; border: 2px solid #b45309; border-radius: 4px; }
   table { width: 100%; border-collapse: collapse; } td, th { border-bottom: 1px solid var(--line); padding: 4px; text-align: left; vertical-align: top; }
   td input[type=text] { width: 100%; box-sizing: border-box; font: inherit; } td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  fieldset { border: 0; } .paste { display: grid; grid-template-columns: 4.5em 1fr 5em; gap: 2px 6px; margin: 8px 0; } .paste small { grid-column: 1 / -1; } .paste input, .paste select { width: 100%; box-sizing: border-box; font: inherit; }
   small { opacity: .75; display: block; } tr.ask { background: var(--warn); } tr.diff { background: var(--bad); } tr.known { background: var(--warn); }
   .box { padding: 6px 8px; margin: 6px 0; border-radius: 4px; } .warn { background: var(--warn); } .bad { background: var(--bad); } .good { color: var(--ok); } #checkpoint .box { font-weight: 600; } .match { background: light-dark(#dff5e4, #1d4028); }
 </style>
@@ -39,6 +40,7 @@
   <h2>Review what will be filled</h2>
   <div id="notes"></div>
   <div id="manual"></div>
+  <fieldset id="pasting" hidden></fieldset>
   <ol id="steps"></ol>
   <div id="unsaved" role="status"></div>
   <button id="fill">Fill</button> <button id="skip">Skip this step</button>

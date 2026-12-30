@@ -10,7 +10,10 @@ const SEGMENTS = ['Mono Carton', 'Insert / Flyer / Leaflet']; // the others (lit
 const num = s => { const n = parseFloat(String(s ?? '').replace(/[₹,\s]/g, '')); return Number.isFinite(n) ? n : 0; };
 const round = (n, d = 2) => Number(n.toFixed(d));
 const near = (a, b, tol = 1) => Math.abs(a - b) <= tol;
+const GSM_TOL = 6; // percent the paper used may differ from the GSM sales asked for, such as 400 for 380; above it the user confirms
 const TOTAL_TOL = 2; // rupees the form's total may differ from the sheet: piece prices and weights are rounded there
+// Pasting may differ 0.05% more: 10002 printed pieces are charged where the sheet has 10000. The user is told.
+const pastingRounding = (sheet, onForm) => (near(sheet, onForm, Math.max(TOTAL_TOL, sheet * 0.0005)) ? Math.abs(sheet - onForm) : 0);
 
 // Processes is typed by hand. A word that is one letter off (wrong, missing, extra or swapped) from exactly one of these is read as that
 // word. The real words that come close are listed too, so that they stay as they are.
@@ -466,6 +469,11 @@ function pieceTerm(n) {
   if (rate === null) return null;
   const rest = [...f]; rest.splice(rest.indexOf(rate), 1); return { qty: rest.reduce((a, b) => a * b, 1), rate };
 }
+// Several ways to divide the prices: the dearer price for the dearer kind of pasting, else the sheet's first price for the first row
+// (the ways are found in that order). A guess: the user has to confirm it.
+const DEAR = [[/manual/i, 6], [/4 corner|6 corner/i, 5], [/twice|thrice/i, 4], [/bottom/i, 3], [/autolock|crash/i, 2], [/fitment|sleeve/i, 1.5], [/./, 1]];
+const dear = x => (DEAR.find(([re]) => re.test(x.type))?.[1] ?? 0) + (/two-way/i.test(x.csv) && !/two-way/i.test(x.type) ? 3 : 0) + (/window/i.test(x.csv) ? 0.2 : 0);
+const likeliest = (ways, list) => { const odd = w => list.reduce((t, a, i) => t + list.filter((b, k) => dear(a) > dear(b) && w[i] < w[k]).length, 0); return ways.reduce((a, w) => (odd(w) < odd(a) ? w : a)); };
 // Variants printed on the same positions: every product has all the UPS of the sheet, so each gets an equal part of the pieces.
 const sharedQty = (job, rows) => (rows.length > 1 && job.ups && job.qty && rows.every(r => num(r.ofs_no_of_ups) === job.ups && num(r.ofs_qty) < job.qty * 0.9) && near(job.ups * job.actual, job.qty, job.qty * 0.01) ? Math.ceil(job.qty / rows.length) : 0);
 // A sheet with several products: pieces are UPS x sheets (the quantity sales asked for when it is practically the same), and "8000*0.25+2000*1"
@@ -484,10 +492,16 @@ function splitProducts(job, rows, options, extra = 0) {
   const pasted = list.filter(x => x.type), base = pasted.length ? pasted : list; for (const x of list) if (!base.includes(x)) x.price = 0; // nothing to paste
   if (!terms.every(Boolean) || !job.f.pasting) { if (all && job.pasting && !(base.length > 1 && (terms.length > 1 || job.pastedText))) base.forEach(x => { x.price = round(job.pasting / sum(base), 4); }); return list; }
   if (new Set(terms.map(t => t.rate)).size === 1 && close(sum(terms), sum(base))) { base.forEach(x => { x.price = terms[0].rate; }); return list; }
-  const found = new Map(), left = terms.map(t => t.qty), pick = [];
-  const next = i => { if (found.size > 400) return; if (i === base.length) { if (left.every((x, k) => Math.abs(x) <= Math.max(1, terms[k].qty * 0.004))) found.set(JSON.stringify(pick)); return; } terms.forEach((t, k) => { if (left[k] >= base[i].qty - Math.max(1, t.qty * 0.004)) { left[k] -= base[i].qty; pick[i] = t.rate; next(i + 1); left[k] += base[i].qty; } }); };
-  if (base.length <= 12) next(0);
-  if (found.size === 1) JSON.parse([...found.keys()][0]).forEach((rate, i) => { base[i].price = rate; }); // several ways to divide: the user is asked
+  const found = new Map(), left = terms.map(t => t.qty), pick = []; let tries = 0;
+  const next = i => { if (found.size > 400 || ++tries > 100000) return; if (i === base.length) { if (left.every((x, k) => Math.abs(x) <= Math.max(1, terms[k].qty * 0.004))) found.set(JSON.stringify(pick)); return; } terms.forEach((t, k) => { if (left[k] >= base[i].qty - Math.max(1, t.qty * 0.004)) { left[k] -= base[i].qty; pick[i] = t.rate; next(i + 1); left[k] += base[i].qty; } }); };
+  next(0);
+  if (found.size === 1 && tries <= 100000) JSON.parse([...found.keys()][0]).forEach((rate, i) => { base[i].price = rate; }); // several ways to divide: the user is asked
+  // No way fits the quantities. One price is for every pasted row; as many prices as rows go by quantity, equal ones in their order.
+  const bySize = l => l.map((x, i) => i).sort((a, b) => l[b].qty - l[a].qty || a - b), rates = new Set(terms.map(t => t.rate)), rough = new Map();
+  if (!found.size && rates.size === 1) base.forEach(x => rough.set(x, terms[0].rate));
+  else if (!found.size && terms.length === base.length) { const t = bySize(terms); bySize(base).forEach((b, k) => rough.set(base[b], terms[t[k]].rate)); }
+  if (rough.size) list.rough = list.map(x => rough.get(x) ?? 0);
+  list.ways = [...found.keys()].map(k => { const w = JSON.parse(k); return list.map(x => (base.includes(x) ? w[base.indexOf(x)] : 0)); });
   return list;
 }
 
@@ -565,7 +579,8 @@ function coatingOrder(text, surface) {
 
 // form = what readForm() returned. Result: rows to review, in the order they must be set.
 // ask: a person must enter it. keep: comes from the sales inquiry, so a different value on the form is not replaced unless ticked.
-function buildPlan(job, form) {
+// chosen: what the user typed in the panel for the products of a sheet whose pasting prices are not clear, { SID: { qty, type, price } }.
+function buildPlan(job, form, chosen = {}) {
   const v = form.values, fields = [], warnings = [], manual = [], sid = sidProcesses(form), is = readPrinting(job, sid);
   // The text often does not count the UV pantones; the SID list has one entry for each.
   if (is.uv && !is.uvPantone && !job.plate) is.uvPantone = Math.max(...(form.product?.rows ?? [form.product?.values]).map(r => (String(r?.ofs_process_csv ?? '').match(/UV Pantone/gi) ?? []).length));
@@ -585,11 +600,11 @@ function buildPlan(job, form) {
   const cut = same ? [num(v.ofs_sheet_length), num(v.ofs_sheet_breadth)] : job.cut;
   if (!cut) warnings.push('Could not read "Sheet & UPS" (expected like "22 X 32 - 6 UPS ___ 7500 + 500 SHEETS").');
   // The product row holds the GSM the sales person asked for; this one is the paper actually printed, as in the sheet, and the paper
-  // cost follows it. It must be within 5% of what sales asked for, otherwise the user has to confirm it.
+  // cost follows it. It must be within GSM_TOL of what sales asked for, otherwise the user has to confirm it.
   const inquiry = (form.product?.rows ?? [form.product?.values]).map(r => num(r?.ofs_gsm_micron)).filter(Boolean); // with several products, the one furthest off counts
-  const asked = inquiry.sort((a, b) => Math.abs(job.gsm - b) - Math.abs(job.gsm - a))[0] || num(v.ofs_gsm_micron), gsmFar = asked > 0 && Math.abs(job.gsm - asked) > asked * 0.05 + 1e-9;
-  add('ofs_gsm_micron', 'GSM / Micron', job.gsm, !asked ? '' : gsmFar ? `sales asked for ${asked}: more than 5% apart, tick to confirm` : `actual paper; sales asked for ${asked}, within 5%`, false, gsmFar);
-  if (gsmFar) warnings.push(`GSM ${job.gsm} in the sheet is more than 5% from the ${asked} the sales person asked for (allowed ${round(asked * 0.95, 1)} to ${round(asked * 1.05, 1)}). Check with sales, and tick GSM below only if it is right.`);
+  const asked = inquiry.sort((a, b) => Math.abs(job.gsm - b) - Math.abs(job.gsm - a))[0] || num(v.ofs_gsm_micron), gsmFar = asked > 0 && Math.abs(job.gsm - asked) > asked * GSM_TOL / 100 + 1e-9;
+  add('ofs_gsm_micron', 'GSM / Micron', job.gsm, !asked ? '' : gsmFar ? `sales asked for ${asked}: more than ${GSM_TOL}% apart, tick to confirm` : `actual paper; sales asked for ${asked}, within ${GSM_TOL}%`, false, gsmFar);
+  if (gsmFar) warnings.push(`GSM ${job.gsm} in the sheet is more than ${GSM_TOL}% from the ${asked} the sales person asked for (allowed ${round(asked * (1 - GSM_TOL / 100), 1)} to ${round(asked * (1 + GSM_TOL / 100), 1)}). Check with sales, and tick GSM below only if it is right.`);
   const paper = PAPER.find(([re]) => re.test(job.processes))?.[1];
   if (paper) fromInquiry('ofs_paper_material', 'Paper Material', paper);
   else if (!v.ofs_paper_material) warnings.push('Paper material not recognised in "Processes". Choose it on the form.');
@@ -836,22 +851,28 @@ function buildPlan(job, form) {
   // One popup per product row. Unit Price (MIS) is written back unchanged here, because the popup would otherwise put in a price calculated
   // before the costing is complete. It is filled at the end, see unitPrices.
   const kept = (row, values, cost) => !!row && Object.entries(values).every(([k, x]) => (typeof x === 'string' ? row[k] === x : near(num(row[k]), x, 0.0005))) && (!cost || near(num(row.ofs_total_pasting_cost), cost, TOTAL_TOL));
-  let openPasting = 0, products = many ? [] : [{ sid: form.product?.name ?? '', label: job.product, values: product, cost: pasting, done: productDone }];
+  let askPasting = null, products = many ? [] : [{ sid: form.product?.name ?? '', label: job.product, values: product, cost: pasting, done: productDone }];
   if (many) {
     const list = form.product.rows?.length === form.product.count ? splitProducts(job, form.product.rows, form.product.types, extra) : [], cost = x => round((x.price ?? 0) * x.qty);
     const pieces = extra ? addends(open(parseFormula(job.f[work]))).map(pieceTerm).filter(Boolean).map(t => t.qty) : [], pasted = list.reduce((t, x) => t + (x.price === 0 ? 0 : x.qty), 0);
     const clear = list.length > 0 && !(extra && (list.some(x => x.price === 0) || pieces.some(q => !near(q, pasted, pasted * 0.02)))) && // which products the extra work is for is then not known
       list.every(x => x.qty && (!pasting || x.price === 0 || (x.price !== null && x.type))) && Math.abs(list.reduce((t, x) => t + cost(x), 0) - pasting) <= Math.max(1, pasting * 0.004);
-    if (clear) products = list.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(pasting && x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }; return { sid: x.name, label: x.product, values, cost: cost(x), done: kept(form.product.rows[i], values, cost(x)) }; });
-    else {
-      openPasting = pasting; // the run goes on when the prices typed by the user add up to this
-      // What is certain is filled: the quantity and the type. The price stays 0 (the popup would load a standard one) and is typed by the user. A row that already has a quantity is left alone.
-      if (list.length && list.every(x => x.qty)) products = list.map((x, i) => ({ sid: x.name, label: x.product, partly: true, values: { ofs_mis_qty: x.qty, ...(x.type && { ofs_pasting_type: x.type, ofs_pasting_price: 0 }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }, cost: 0, done: num(form.product.rows[i].ofs_mis_qty) > 0 }));
-      manual.push(`This sheet has ${form.product.count} products and their pasting is not clear from "${job.f.pasting || pasting}". ${products.length ? 'The button fills MIS Qty and Pasting Type and then waits: enter the Pasting Price in each popup.' : 'Enter it in each product row and save the popup.'}`,
-        ...list.map(x => `${x.name} ${x.product}: MIS Qty ${x.qty}, Pasting Type ${x.type || '(choose)'}, Pasting Price ${x.price ?? '(choose)'}.`), `Pasting must add up to ₹${pasting}.`);
-    }
+    if (clear && !extra && new Set(list.map(x => x.price).filter(Boolean)).size > 1) warnings.push(`Several pasting prices, divided by the quantities: ${list.map(x => `${x.product || x.name}: ${x.qty} × ${x.price}`).join('; ')}. Please check.`);
+    if (clear && !Object.keys(chosen).length) products = list.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(pasting && x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(form.product.rows[i].ofs_unit_price_mis) }; return { sid: x.name, label: x.product, values, cost: cost(x), done: kept(form.product.rows[i], values, cost(x)) }; });
+    else if (list.length) {
+      // The user enters the prices in the panel, next to the quantity and type that are known, and the tool fills the popups. Prices that are already in the popups and add up are taken over.
+      const now = form.product.rows, typed = now.reduce((t, r) => t + num(r.ofs_total_pasting_cost), 0), onForm = pasting > 0 && now.every(r => num(r.ofs_mis_qty)) && near(typed, pasting, Math.max(TOTAL_TOL, pasting * 0.0005)), some = list.some(x => x.type);
+      const lines = list.map((x, i) => ({ sid: x.name, label: x.product, qty: onForm ? num(now[i].ofs_mis_qty) : x.qty, type: x.type, price: onForm ? num(now[i].ofs_pasting_price) : !pasting || (some && !x.type) ? 0 : null, ...chosen[x.name] }));
+      const ways = extra ? [] : list.ways ?? [], rough = extra ? undefined : list.rough, fit = ways.filter(w => lines.every((x, i) => x.price === null || x.price === w[i]));
+      const way = fit.length ? likeliest(fit, list) : rough, guessed = !!way && lines.some(x => x.price === null); // every price the tool puts in has to be confirmed, also when it moves after a correction
+      if (way) lines.forEach((x, i) => { x.price ??= way[i]; });
+      const total = round(lines.reduce((t, x) => t + num(x.price) * x.qty, 0)), diff = round(total - pasting), rs = n => `₹${n.toLocaleString('en-IN')}`, open = lines.some(x => x.price === null), small = pastingRounding(pasting, total) > 0 || !diff;
+      askPasting = { lines, formula: `${job.f.pasting || job.pasting}${extra ? ` + ${tape ? round(tape) : job.f[work] || round(extra)} (other work)` : ''}`, prices: [...new Set([...ways.flat(), ...rough ?? []])].filter(Boolean), guessed, ok: !open && small && !guessed, note: guessed ? `The tool GUESSED which price is for which product${fit.length > 1 ? ' (dearer pasting = dearer price, else in the order of the rows)' : ''}. Together ${rs(total)}${small ? ', as in the sheet' : `, but the sheet has ${rs(pasting)}`}. Check each quantity and price, correct it if needed, then press "Prices are right".` : open ? `Together they must be ${rs(pasting)}.` : !diff ? `✓ Together ${rs(total)}, as in the sheet.` : small ? `✓ Together ${rs(total)}: ${rs(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'} than the sheet (${round(Math.abs(diff) / pasting * 100, 3)}%). This is rounding and is accepted.`
+        : `Together ${rs(total)}, but the sheet has ${rs(pasting)}: ${rs(Math.abs(diff))} ${diff > 0 ? 'more' : 'less'}. Please correct it, otherwise the total will not match and the form is not saved.` };
+      products = lines.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(now[i].ofs_unit_price_mis) }, sum = round(num(x.price) * x.qty); return { sid: x.sid, label: x.label, values, cost: sum, done: x.price !== null && kept(now[i], values, sum) }; });
+    } else manual.push(`BSS did not give the ${form.product.count} products of this form. Enter MIS Qty, Pasting Type and Pasting Price in each product popup yourself. Pasting must add up to ₹${pasting}.`);
   }
-  return { openPasting, blockInSpot: inSpot, gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
+  return { askPasting, blockInSpot: inSpot, gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
 }
 
 // Without a formula: the plate charge covers the first 1000 sheets, so pulling is charged on the rest.
@@ -865,7 +886,9 @@ function validate(job, plan, get, rowValue = r => r.value) {
   const errors = [], sum = (...f) => f.reduce((t, x) => t + num(get(x)), 0);
   const segment = get('ofs_segment');
   if (segment && !SEGMENTS.includes(segment)) errors.push(`"${segment}" quotations are costed on a different part of the form. Filling is not supported yet.`);
-  if (plan.gsmFar && !near(num(get('ofs_gsm_micron')), job.gsm, 0.01)) errors.push(`GSM ${job.gsm} is more than 5% from the ${plan.asked} sales asked for. Tick GSM to confirm it.`);
+  if (plan.gsmFar && !near(num(get('ofs_gsm_micron')), job.gsm, 0.01)) errors.push(`GSM ${job.gsm} is more than ${GSM_TOL}% from the ${plan.asked} sales asked for. Tick GSM to confirm it.`);
+  if (plan.askPasting?.guessed) errors.push('Check the pasting prices in the yellow box above, then press "Prices are right" there.');
+  else if (plan.askPasting?.lines.some(x => x.price === null || !x.qty || (x.price > 0 && !x.type))) errors.push('Enter the quantity, type and pasting price of every product in the yellow box above (price 0 when it is not pasted).');
   if (plan.uvInLami && job.lamiRate) {
     const total = sum('ofs_sq_inch_price_factor', 'ofs_back_sq_inch_price_factor') + plan.rows.reduce((t, r) => t + num(rowValue(r)) * r.weight, 0);
     if (!near(total, job.lamiRate * job.lamiSides, 0.005)) errors.push(`UV price factor + lamination rates are ${round(total, 3)}, sheet says ${round(job.lamiRate * job.lamiSides, 3)}.`);
@@ -902,7 +925,8 @@ function compareTotals(job, form) {
     ['Pasting', job.pasting + extra, pasted],
     ['Total Cost (includes pasting)', job.total, num(v.ofs_total_cost)],
   ].map(([label, sheet, onForm]) => ({ label, sheet: round(sheet), form: round(onForm), ok: near(sheet, onForm), note: '' }));
-  totals.at(-1).ok = near(totals.at(-1).sheet, totals.at(-1).form, TOTAL_TOL);
+  const paste = totals.at(-2), rounding = pastingRounding(paste.sheet, paste.form); if (rounding) paste.ok = true;
+  totals.at(-1).ok = near(totals.at(-1).sheet, totals.at(-1).form, TOTAL_TOL + rounding);
   if (!totals.at(-1).ok && form.dirty) totals.at(-1).note = 'The form updates this when you save, and needs pasting from the product row.';
   // The sheet charges lamination on Paper Width x Length, the form on the cutting size.
   const lami = totals.find(t => t.label === 'Lamination'), total = totals.at(-1);
@@ -923,13 +947,13 @@ function unitPrices(form) {
 }
 
 function checkTotal(job, form) {
-  const rows = compareTotals(job, form), parts = rows.slice(0, -1), saved = !form.dirty;
+  const rows = compareTotals(job, form), parts = rows.slice(0, -1), saved = !form.dirty, tol = TOTAL_TOL + pastingRounding(parts.at(-1).sheet, parts.at(-1).form);
   const onForm = round(saved ? num(form.values.ofs_total_cost) : parts.reduce((t, r) => t + r.form, 0)), sheet = round(job.total), diff = round(onForm - sheet);
   const mis = round(job.quoted * job.qty), misForm = num(form.values.ofs_total_cost_mis);
   const pieces = (form.product?.rows ?? []).reduce((t, r) => t + num(r.ofs_mis_qty), 0) || job.qty; // unit prices are rounded to 0.001
   // After a save the total can still hold an old amount of a row that has changed since; the next save would then change it.
-  const sum = round(parts.reduce((t, r) => t + r.form, 0)), stale = saved && !!(form.product?.values || form.product?.rows?.length) && near(onForm, sheet, TOTAL_TOL) && !near(sum, sheet, TOTAL_TOL);
-  return { saved, sheet, form: onForm, diff, sum, stale, ok: near(onForm, sheet, TOTAL_TOL) && !stale, wrong: parts.filter(r => !r.ok).map(r => ({ label: r.label, diff: round(r.form - r.sheet) })), mis, misForm, misOk: near(misForm, onForm, 1 + pieces * 0.0005) };
+  const sum = round(parts.reduce((t, r) => t + r.form, 0)), stale = saved && !!(form.product?.values || form.product?.rows?.length) && near(onForm, sheet, tol) && !near(sum, sheet, tol);
+  return { saved, sheet, form: onForm, diff, sum, stale, ok: near(onForm, sheet, tol) && !stale, wrong: parts.filter(r => !r.ok).map(r => ({ label: r.label, diff: round(r.form - r.sheet) })), mis, misForm, misOk: near(misForm, onForm, 1 + pieces * 0.0005) };
 }
 
 const sameValue = (a, b) => (String(a ?? '').trim() === String(b ?? '').trim())
