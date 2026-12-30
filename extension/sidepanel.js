@@ -13,7 +13,7 @@ const say = (text, cls = '') => { if (text) log.push(`${new Date().toISOString()
 
 async function inPage(func, args = []) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (func === fillForm && tab.id !== tabId) throw new Error('You switched tabs. Go back to the quotation, or open it again.');
+  if (tabId && tab.id !== tabId) throw new Error('You switched tabs. Go back to the quotation, or open it again.');
   tabId = tab.id;
   let out;
   try { [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func, args }); }
@@ -48,7 +48,7 @@ $('find').addEventListener('input', () => {
   reset(); list(found, `${found.length} found: choose one`);
 });
 $('paste').addEventListener('input', () => sheetPath($('paste').value) ? ($('link').value = $('paste').value.trim(), $('paste').value = '', $('save').click()) : load(() => [{ values: parseTSV($('paste').value) }],
-  'Pasted without formulas: the front/back split of two-sided jobs must be typed. Use the quotation number or an Excel file to get it automatically.'));
+  'Pasted without formulas: the front/back split of two-sided jobs and the pasting prices of several products must be typed. Use the quotation number or an Excel file to get it automatically.'));
 
 // ---- Quotation number -> column -> its form ----
 const sheetPath = link => /^https:\/\/docs\.google\.com(\/spreadsheets\/(?:u\/\d+\/)?d\/[\w-]+)/.exec(link.trim())?.[1];
@@ -125,7 +125,7 @@ function review(j, keepSkipped = false) { job = j; confirmed = false; if (!keepS
 
 $('read').addEventListener('click', guard(async () => {
   reset(); say('Reading…');
-  const chosen = picked && !form; picked = false;
+  const chosen = picked && !form; picked = false; tabId = 0;
   form = await inPage(readForm);
   if (form.inquiry !== 'Offset') throw new Error(`This is a "${form.inquiry}" quotation. Only Offset is supported.`);
   const mine = jobsFor(jobs, form), final = mine.length ? finalJob(mine, form.values.mis_remarks) : null;
@@ -171,9 +171,11 @@ const PRODUCT = { ofs_mis_qty: 'MIS Qty', ofs_pasting_type: 'Pasting Type', ofs_
 let filled = false, checked = false, lastSaves = null, working = false, started = false;
 function steps() {
   const list = [];
-  const short = p => Object.entries(p.values).filter(([k]) => k !== 'ofs_unit_price_mis').map(([k, v]) => `${PRODUCT[k]} ${v}`).join(', ');
+  const row = p => form.product?.rows?.find(r => r.name === p.sid) ?? form.product?.values, was = (p, k, v) => { const x = row(p)?.[k]; return !p.done && x && x !== '0' && !sameValue(x, v) ? ` (now ${x})` : ''; };
+  const short = p => Object.entries(p.values).filter(([k]) => k !== 'ofs_unit_price_mis').map(([k, v]) => `${PRODUCT[k]} ${v}${was(p, k, v)}`).join(', ');
   if (plan.products.length) list.push({ id: 'product', done: plan.products.every(p => p.done), text: plan.products.length === 1 ? `Product popup: ${short(plan.products[0])}.`
     : `${plan.products.length} product popups: ${plan.products.map(p => `${p.done ? '✓ ' : ''}${p.label.slice(0, 40)} (${short(p)})`).join('; ')}.` });
+  if (plan.openPasting) list.push({ id: 'pasting', done: pastingTyped(), text: `You: enter the Pasting Price in each product popup. It must add up to ₹${plan.openPasting}.` });
   if (plan.other.length) list.push({ id: 'other', done: false, text: `${plan.other.map(o => `${o.process} ₹${o.value} (now ₹${o.now})`).join(', ')}.` });
   list.push({ id: 'costing', done: filled, text: 'Costing values below.' });
   list.push({ id: 'check', done: checked, text: 'Save the form, if its total matches the sheet.' });
@@ -181,6 +183,7 @@ function steps() {
   list.push({ id: 'price', done: after && prices.length > 0 && prices.every(p => p.done), text: `Unit Price (MIS): copy the calculated Unit Price${after && prices.length ? ` (${prices.map(p => p.price).join(', ')})` : ''} in each product popup.` });
   return list;
 }
+const pastingTyped = () => near((form.product?.rows ?? []).reduce((t, r) => t + num(r.ofs_total_pasting_cost), 0), plan.openPasting, TOTAL_TOL);
 const nextStep = () => steps().find(s => !s.done && !skipped.includes(s.id));
 function showSteps() {
   const next = nextStep();
@@ -189,14 +192,15 @@ function showSteps() {
   $('fill').textContent = !next ? '✓ All steps are done' : confirmed ? 'Press again: unsaved changes will be lost' : started ? 'Continue' : 'Fill everything';
   $('fill').className = confirmed ? 'again' : '';
   $('unsaved').replaceChildren(...(form.dirty && !filled ? [box(confirmed ? 'The form has unsaved changes. Filling reloads the form and loses them. Press the orange button to go on, or save the form first.' : 'This form already has unsaved changes.', 'warn')] : []));
-  $('skip').hidden = !next || !(['product', 'other'].includes(next.id) || (next.id === 'check' && !form.dirty && started)); // a saved total that differs can be accepted
+  $('skip').hidden = !next || !(['product', 'pasting', 'other'].includes(next.id) || (next.id === 'check' && !form.dirty && started)); // a saved total that differs can be accepted
 }
 $('skip').addEventListener('click', () => { const next = nextStep(); if (next && !working) { skipped.push(next.id); say(''); check(); } });
 
 async function reread(mine, wait) {
   await pause(wait);
   const [again] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: readForm }).catch(() => []);
-  if (again?.result?.name !== form.name || job !== mine) return false;
+  if (job !== mine) return false;
+  if (again?.result?.name !== form.name) { say('The quotation page did not answer. Wait until it is loaded, then press Continue.', 'bad'); return false; }
   // What the user typed or ticked in the list is kept.
   const key = r => (r.table ? `${r.table}/${r.name}` : r.field), edits = new Map([...plan.fields, ...plan.rows].filter(r => r.input.value !== String(r.value) || r.touched).map(r => [key(r), [r.input.value, r.tick.checked]]));
   form = again.result; review(mine, true);
@@ -216,7 +220,7 @@ async function watchUnsaved(mine) {
 
 // Each step returns true when the next one may start.
 async function doProduct() {
-  const mine = job, tries = {}, partly = plan.products.some(x => x.partly && !x.done);
+  const mine = job, tries = {};
   for (let p; (p = plan.products.find(x => !x.done));) {
     const n = plan.products.indexOf(p) + 1, all = plan.products.length;
     if ((tries[p.sid] = (tries[p.sid] ?? 0) + 1) > 2) { say(`${p.sid} ${p.label} did not keep all the new values. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
@@ -228,8 +232,16 @@ async function doProduct() {
     }
     if (!await reread(mine, 2000)) return false;
   }
-  if (partly) say('MIS Qty and Pasting Type are filled. Now enter the Pasting Price in each product popup and save it (see "By hand"), then press Continue.', 'warn');
-  return !partly;
+  return true;
+}
+
+// The sheet does not say which product has which price, so the user types them.
+async function doPasting() {
+  if (!await reread(job, 0)) return false;
+  if (!plan.openPasting || pastingTyped()) return true; // 0: with the types the user chose, the sheet is clear
+  const now = round((form.product?.rows ?? []).reduce((t, r) => t + num(r.ofs_total_pasting_cost), 0));
+  say(`${plan.products.length ? 'MIS Qty and Pasting Type are filled. ' : ''}Now enter the Pasting Price in each product popup and save it (see "By hand"), then press Continue. It must add up to ₹${plan.openPasting}; the form has ₹${now}.`, 'warn');
+  return false;
 }
 
 async function doOther() {
@@ -272,12 +284,14 @@ function totals() {
 }
 
 $('fill').addEventListener('click', guard(async () => {
+  if (working) return;
+  if (!started && !confirmed && !await reread(job, 0)) return; // what the user changed on the form since it was opened
   const next = nextStep();
-  if (working || !next) return;
+  if (!next) return;
   if (['product', 'other'].includes(next.id) && form.dirty && !confirmed) { confirmed = true; log.push(`${new Date().toISOString()} Unsaved changes: asked to press again`); check(); watchUnsaved(job); return; }
   confirmed = false; working = started = true; check();
   try {
-    for (let s = next; s; s = nextStep()) if (!await ({ product: doProduct, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
+    for (let s = next; s; s = nextStep()) if (!await ({ product: doProduct, pasting: doPasting, other: doOther, costing: doCosting, check: doCheck, price: doPrice })[s.id]()) break;
   } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); }
 }));
 
@@ -303,6 +317,9 @@ async function refresh() {
 // Saves the form, but only when the total matches the sheet. A form the user saved is only compared.
 async function doCheck() {
   await refresh();
+  // Saving a popup or an Other Process row reloads the form and drops costing that was not saved: fill it again.
+  const set = plan.fields.filter(r => r.tick.checked && !sameValue(r.now, r.input.value));
+  if (filled && !form.dirty && set.length && set.every(r => sameValue(form.values[r.field], r.now))) return reread(job, 0);
   if (form.dirty) {
     if (!checkTotal(job, form).ok) {
       totals(); say('Filled, NOT saved. The total does not match the sheet: see the checkpoint. Correct the form and press Continue, or save it yourself.', 'bad');
@@ -324,8 +341,7 @@ async function doPrice() {
   await refresh();
   if (form.dirty) { say('The form has unsaved values. Save it, then press Continue.', 'bad'); return false; }
   if (!unitPrices(form).length) { say('BSS did not give the product rows, so Unit Price (MIS) was not filled. Press Continue to try again.', 'bad'); return false; }
-  for (let p; (p = unitPrices(form).find(x => !x.done));) {
-    if (!p.price) { say(`${p.sid} ${p.label} has no calculated Unit Price, so Unit Price (MIS) was not filled.`, 'bad'); return false; }
+  for (let p; (p = unitPrices(form).find(x => !x.done && x.price));) {
     if ((tries[p.sid] = (tries[p.sid] ?? 0) + 1) > 2) { say(`${p.sid} ${p.label} did not keep Unit Price (MIS) ${p.price}. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
     say(`Copying Unit Price ${p.price} to Unit Price (MIS): ${p.label}…`);
     const { saved, failed } = await inPage(fillProduct, [form.name, p.sid, { ofs_unit_price_mis: p.price }, 0]);
@@ -333,6 +349,8 @@ async function doPrice() {
     await pause(2000); await refresh();
   }
   totals();
+  const none = unitPrices(form).filter(x => !x.price);
+  if (none.length) { say(`${none.map(p => `${p.sid} ${p.label}`).join('; ')}: no calculated Unit Price, so Unit Price (MIS) was not filled there. Check it.`, 'bad'); return false; }
   const c = checkTotal(job, form), quoted = Math.abs(c.mis - c.misForm) > 10 ? ` The sheet quoted ${job.quoted} × ${job.qty} = ${rs(c.mis)}.` : '';
   say(c.misOk ? `All saved. Total Cost ${rs(c.form)} and Total Cost (MIS) ${rs(c.misForm)} match.${quoted}` : `Saved, but Total Cost (MIS) is ${rs(c.misForm)} and Total Cost is ${rs(c.form)}. Check Unit Price (MIS) of each product.`, c.misOk ? 'match' : 'bad');
   return c.misOk;
@@ -347,7 +365,7 @@ async function watchSave(mine) {
     if (id !== watching || job !== mine || form?.name !== name || checked) return;
     const [out] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: formState }).catch(() => []);
     if (!out?.result || out.result.name !== name) return;
-    if (!out.result.dirty && !working) { working = true; try { await pause(1500); if (await doCheck()) await doPrice(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); } return; }
+    if (!out.result.dirty && !working) { working = true; try { await pause(1500); if (await doCheck() && checked) await doPrice(); } catch (e) { say(e.message, 'bad'); } finally { working = false; check(); report(); } return; }
   }
 }
 

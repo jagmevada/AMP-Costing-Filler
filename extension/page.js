@@ -125,6 +125,8 @@ async function fillProduct(name, sid, values, pastingCost) {
   }
   if (!row) return { error: `The product row ${sid} did not appear in the table. Scroll the table to the left until its SID shows, and press Continue.` };
   const ready = () => window.cur_dialog?.fields_dict?.ofs_pasting_price && window.cur_dialog.fields_dict.ofs_unit_price_mis && window.cur_dialog.$wrapper?.is(':visible');
+  const other = ready() && window.cur_dialog.get_value('sid_name');
+  if (other && other !== sid) return { error: `The popup of another product (${other}) is open. Save or close it, then press Continue.` };
   if (!ready()) {
     row.scrollIntoView({ block: 'center' });
     // The row must be selected first, as with a real mouse. Without that the form opens a blank popup that belongs to no product.
@@ -158,7 +160,7 @@ async function fillProduct(name, sid, values, pastingCost) {
   }
   button?.prop('disabled', false);
   const pasting = Number(d.get_value('ofs_total_pasting_cost') || 0), failed = wrong().map(([k, v]) => `${d.fields_dict[k]?.df.label ?? k}: wanted ${v}, popup has ${d.get_value(k) || 'nothing'}`);
-  if (pastingCost && Math.abs(pasting - pastingCost) > 1) failed.push(`Total Pasting Cost is ₹${pasting}, sheet says ₹${pastingCost}`);
+  if (pastingCost && Math.abs(pasting - pastingCost) > 2) failed.push(`Total Pasting Cost is ₹${pasting}, sheet says ₹${pastingCost}`);
   if (pastingCost && !d.get_value('ofs_pasting_type')) failed.push('Pasting Type is blank');
   if (failed.length || !button?.length) return { saved: false, failed: failed.length ? failed : ['the popup has no Save button'] };
   button.trigger('click');
