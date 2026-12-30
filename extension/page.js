@@ -116,13 +116,14 @@ async function fillProduct(name, sid, values, pastingCost) {
   if (!['Pending', 'Layout Set', 'Sent to MIS', 'Sent to MIS for Revision'].includes(f.doc.status)) return { error: `Status is "${f.doc.status}", so nothing was filled.` };
   const find = () => [...f.$wrapper[0].querySelectorAll('.ag-center-cols-container .ag-row')].find(r => [...r.querySelectorAll('.ag-cell')].some(c => c.textContent.trim() === sid));
   let row = find();
-  for (let i = 0; i < 40 && !row; i++) { // not drawn yet: bring the table into view, page through it and wait, up to 10 seconds
+  for (let i = 0; i < 40 && !row; i++) { // not drawn: bring the table into view, go to its left side (columns out of view are not drawn, and SID is the first), page through it and wait, up to 10 seconds
+    for (const x of f.$wrapper[0].querySelectorAll('.ag-center-cols-viewport, .ag-body-horizontal-scroll-viewport')) x.scrollLeft = 0;
     const box = f.$wrapper[0].querySelector('.ag-root-wrapper'), view = f.$wrapper[0].querySelector('.ag-body-viewport');
     box?.scrollIntoView({ block: 'center' });
     if (view) view.scrollTop = view.scrollTop + view.clientHeight >= view.scrollHeight - 1 ? 0 : view.scrollTop + view.clientHeight;
     await wait(250); row = find();
   }
-  if (!row) return { error: `The product row ${sid} did not appear in the table. Scroll to it and press Continue.` };
+  if (!row) return { error: `The product row ${sid} did not appear in the table. Scroll the table to the left until its SID shows, and press Continue.` };
   const ready = () => window.cur_dialog?.fields_dict?.ofs_pasting_price && window.cur_dialog.fields_dict.ofs_unit_price_mis && window.cur_dialog.$wrapper?.is(':visible');
   if (!ready()) {
     row.scrollIntoView({ block: 'center' });
