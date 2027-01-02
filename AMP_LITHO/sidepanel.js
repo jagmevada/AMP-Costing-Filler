@@ -445,12 +445,22 @@ async function doCheck() {
 }
 
 // Copies each product's calculated Unit Price to Unit Price (MIS), so that Total Cost (MIS) equals Total Cost.
+const NO_PUNCHING = ['Pulling', 'Cost'].map(x => ({ field: `ofs_punching_${x.toLowerCase()}`, label: `Punching ${x}`, value: 0 }));
+const ownPunching = () => plan.noPunching && NO_PUNCHING.some(x => num(form.values[x.field]));
 async function doPrice() {
   const tries = {}, rs = n => `₹${n.toLocaleString('en-IN')}`;
   await refresh();
   if (form.dirty) { say('The form has unsaved values. Save it, then press Continue.', 'bad'); return false; }
   if (!unitPrices(form).length) { say('BSS did not give the product rows, so Unit Price (MIS) was not filled. Press Continue to try again.', 'bad'); return false; }
-  for (let p; (p = unitPrices(form).find(x => !x.done && x.price));) {
+  for (let p, round = 0; (p = unitPrices(form).find(x => !x.done && x.price)) || ownPunching();) {
+    if (!p) { // saving the SIDs made BSS fill in its punching again
+      if (++round > 3) { say('BSS keeps filling in punching, although no SID has punching. Set Punching Pulling and Punching Cost to 0 yourself, save the form and press Continue.', 'bad'); return false; }
+      say('BSS filled in punching by itself. Setting it back to 0 and saving…');
+      const { failed } = await inPage(fillForm, [form.name, NO_PUNCHING, []]); await refresh();
+      if (failed.length || !checkTotal(job, form).ok) { totals(); say(`Not saved after setting punching to 0${failed.length ? `: ${failed.join('; ')}` : ', the total does not match the sheet'}. Check the form, save it yourself and press Continue.`, 'bad'); return false; }
+      if (form.dirty) { await inPage(saveForm, [form.name]); await pause(1500); await refresh(); }
+      continue;
+    }
     if ((tries[p.sid] = (tries[p.sid] ?? 0) + 1) > 2) { say(`${p.sid} ${p.label} did not keep Unit Price (MIS) ${p.price}. Double-click its row to check it, then press Continue.`, 'bad'); return false; }
     say(`Copying Unit Price ${p.price} to Unit Price (MIS): ${p.label}…`);
     const { saved, failed } = await inPage(fillProduct, [form.name, p.sid, { ofs_unit_price_mis: p.price }, 0]);

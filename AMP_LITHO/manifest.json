@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AMP_LITHO",
-  "version": "0.24.1",
+  "version": "0.24.2",
   "description": "Fills the MIS costing of a Litho Laminated Carton quotation from its Excel file on Google Drive. Saves only when the total matches.",
   "minimum_chrome_version": "123",
   "permissions": [

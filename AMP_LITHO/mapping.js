@@ -945,7 +945,10 @@ function buildPlan(job, form, chosen = {}, answers = {}) {
       products = lines.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(now[i].ofs_unit_price_mis) }, sum = round(num(x.price) * x.qty); return { sid: x.sid, label: x.label, values, cost: sum, done: x.price !== null && kept(now[i], values, sum) }; });
     } else manual.push(`BSS did not give the ${form.product.count} products of this form. Enter MIS Qty, Pasting Type and Pasting Price in each product popup yourself. Pasting must add up to ₹${pasting}.`);
   }
-  return { askPasting, questions, blockInSpot: inSpot, gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
+  // BSS fills in its own punching when a SID is saved, also for an Insert without any punching. Last in the list, so after everything that could bring it back. [Told 2 Jan 2027, Inserts only]
+  const noPunching = insert && sid.length > 0 && !sid.some(x => /punch/i.test(x)) && !fields.some(f => f.field === 'ofs_punching_cost');
+  if (noPunching) for (const [f, label] of [['ofs_punching_pulling', 'Punching Pulling'], ['ofs_punching_cost', 'Punching Cost']]) add(f, label, 0, 'no SID has punching, so what BSS fills in by itself is removed');
+  return { askPasting, questions, noPunching, blockInSpot: inSpot, gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
 }
 
 // Without a formula: the plate charge covers the first 1000 sheets, so pulling is charged on the rest.
