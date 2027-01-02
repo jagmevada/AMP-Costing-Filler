@@ -6,7 +6,15 @@ const PAPER = [[/FBB\s*-?\s*(?:NR?|NATURAL)\b/i, 'FBB - Natural (FN)'], [/FBB\s*
   [/ART\s*(?:PAPER|PAER|CARD)/i, 'Art Card / Art paper'], [/MAPLIT/i, 'Maplitho - Uncoated'],
   [/\bGB\b|GREY\s*BACK/i, 'Grey Back Duplex (GB)'], [/\bWB\b|WHITE\s*BACK/i, 'White back duplex (WB)']];
 const LITHO = 'Litho Laminated Carton'; // costed from its own Excel file, see litho.js
-const SEGMENTS = ['Mono Carton', 'Insert / Flyer / Leaflet']; // the others (litho, rigid, books) are costed on other parts of the form
+const INSERT = 'Insert / Flyer / Leaflet';
+const SEGMENTS = ['Mono Carton', INSERT]; // the others (litho, rigid, books, stickers) are costed on other parts of the form
+// The product code of the SIDs says which rules a job gets: 26MC... Mono Carton, 26IFL... Insert / Flyer / Leaflet. Mono
+// Carton must stay as it is, so every Insert rule asks kindOf first. A form with any MC product is Mono Carton; without codes the segment decides.
+const CODE_KIND = { MC: 'Mono Carton', IFL: INSERT };
+function kindOf(form) {
+  const codes = (form.product?.rows ?? [form.product?.values]).map(r => /(?:^|[^0-9A-Z])\d\d\s*-?\s*(MC|IFL)\s*-?\s*\d/i.exec(` ${r?.ofs_product_name ?? ''}`)?.[1].toUpperCase()).filter(Boolean);
+  return CODE_KIND[codes.includes('MC') ? 'MC' : codes[0]] ?? form.values.ofs_segment;
+}
 
 const num = s => { const n = parseFloat(String(s ?? '').replace(/[₹,\s]/g, '')); return Number.isFinite(n) ? n : 0; };
 const round = (n, d = 2) => Number(n.toFixed(d));
@@ -86,6 +94,7 @@ const countRate = n => { n = open(n); return n?.op === '*' ? [Math.min(n.a.v, n.
 
 // (A+(b*C)) -> { plate: A, pantone: b, pantoneCost: b*C }. b is a number of plates, so it is always the smaller factor.
 // Staff also write A+C (b = 1) or C+A. That is only clear when one number can be nothing but a CMYK set; otherwise null, and the user is asked.
+const PLATE_LIFE = 50000; // sheets; a thumb rule (50000 to 70000 or more, by paper) for when plates wear out. It only decides what is suggested
 const PLATE_SET = 4000, PANTONE_MIN = 1000, PANTONE_MAX = 3500; // a CMYK set costs 5000 or more, a pantone plate usually 1500 to 2500
 function plateSide(node, hasPantone, alone) {
   if (!hasPantone) return { plate: node.v, pantone: 0, pantoneCost: 0, ...(addends(open(node)).length > 1 && { guess: true }) };
@@ -137,7 +146,11 @@ function splitPlates(formula, twoSided, hasPantone = true, pantoneTotal = 0) {
 }
 // Older entries have no brackets and the parts in any order ("5000+5000+1500*2+1500*2"). "Processes" says which colours are on
 // which side, so the prices can be matched to them: a CMYK set is by far the dearest, and a pantone plate costs more than a black one.
-function readSides(text) {
+// One colour can be any of C, M, Y or K: "CMYK FS + M BS". "(B+F)" is both sides; "CMYK FS & BLACK BS" is two parts.
+const tidyColours = text => text.replace(/(\d)\s*PRINTING\s*PANTONE/gi, '$1 PANTONE').replace(/\(\s*(?:B\s*\+\s*F|F\s*\+\s*B)\s*\)/gi, ' FB').replace(/\b(FS|F\/S|FRONT(?:\s*SIDE)?)\s*[&,]/gi, '$1 +').replace(/\b(CMYK|BLACK|[CMYK]|\d\s*P)\s+([FB])\s*(?=\+|$)/gi, '$1 $2S ')
+  .replace(/(^|\+)\s*\(?\s*(?:C|M|Y|CYAN|MAGENTA|YELLOW)\s*\)?\s*(?=(?:FRONT|BACK|F\/?S|B\/?S|FB|F\/B|SS|SD|GP|BOTH)\b)/gi, '$1 SINGLE COLOR ');
+function readSides(text, insert = false) {
+  if (insert) text = tidyColours(text);
   const spread = (inner, side) => inner.split('+').map(x => `${x} ${side}`).join('+');
   const t = text.replace(/\(([^()]*)\)\s*(BACK|FRONT|FB\b|BOTH)/gi, (_, a, b) => spread(a, b)).replace(/\b(BACK|FRONT)\s*(?:SIDE)?\s*-?\s*\(([^()]*)\)/gi, (_, a, b) => spread(b, a));
   const sides = [{ cmyk: 0, black: 0, pantone: 0 }, { cmyk: 0, black: 0, pantone: 0 }];
@@ -435,7 +448,8 @@ function fitMinimums(rates, surface, uv = 0) {
 }
 
 // What the "Processes" text says about printing.
-function readProcesses(text) {
+function readProcesses(text, insert = false) {
+  if (insert) text = tidyColours(text);
   const plain = text.replace(/SPOT\s*UV\s*-?\s*EMBOSS/gi, 'SPOT UV');
   const pantone = [...text.matchAll(/(\d+)\s*(?:UV\s*)?(?:(?:FRONT|BACK)\s*PRINTING\s*)?(?:P|PANTONE)\b/gi)].reduce((t, m) => t + Number(m[1]), 0) || (/PANTONE/i.test(text) ? 1 : 0);
   const count = re => [...text.matchAll(re)].reduce((t, m) => t + Number(m[1]), 0);
@@ -444,8 +458,8 @@ function readProcesses(text) {
 }
 
 // A sheet without plates and pulling whose SID list has UV printing: staff did not type "UV" in Processes.
-function readPrinting(job, sid) {
-  const is = readProcesses(job.processes), cmykw = sid.some(x => /^uv cmykw$/i.test(x));
+function readPrinting(job, sid, kind) {
+  const is = readProcesses(job.processes, kind === INSERT), cmykw = sid.some(x => /^uv cmykw$/i.test(x));
   if (!is.uv && !job.plate && !job.pulling && job.lamiRate && (cmykw || sid.some(x => /^uv pantone$/i.test(x)))) { is.uv = true; is.cmyk ||= cmykw && !/\bK\s*W/i.test(job.processes); }
   return is;
 }
@@ -470,6 +484,13 @@ function pieceTerm(n) {
   const small = f.filter(v => v % 1 && v < 50), rate = small.length === 1 ? small[0] : f.length === 2 ? Math.min(...f) : null;
   if (rate === null) return null;
   const rest = [...f]; rest.splice(rest.indexOf(rate), 1); return { qty: rest.reduce((a, b) => a * b, 1), rate };
+}
+// "(10000*0.5)+(750*2)" in Punching/Folding: pieces x folding price plus pulls x punching price. Null when it has only one kind.
+function punchAndFold(job) {
+  const terms = addends(open(parseFormula(job.f.punching))), isFold = n => { const c = n && pieceTerm(n); return !!c && c.rate < 5 && (c.rate % 1 > 0 || near(c.qty, job.qty, job.qty * 0.02)); };
+  const folds = terms.filter(isFold), rest = terms.filter(n => !isFold(n)), add = l => l.reduce((t, n) => t + n.v, 0);
+  if (!folds.length || !rest.length || !rest.every(Boolean)) return null;
+  const [n, rate] = rest.length === 1 ? countRate(rest[0]) ?? [1, add(rest)] : [1, add(rest)]; return { fold: add(folds), punch: add(rest), n, rate };
 }
 // Several ways to divide the prices: the dearer price for the dearer kind of pasting, else the sheet's first price for the first row
 // (the ways are found in that order). A guess: the user has to confirm it.
@@ -582,8 +603,9 @@ function coatingOrder(text, surface) {
 // form = what readForm() returned. Result: rows to review, in the order they must be set.
 // ask: a person must enter it. keep: comes from the sales inquiry, so a different value on the form is not replaced unless ticked.
 // chosen: what the user typed in the panel for the products of a sheet whose pasting prices are not clear, { SID: { qty, type, price } }.
-function buildPlan(job, form, chosen = {}) {
-  const v = form.values, fields = [], warnings = [], manual = [], sid = sidProcesses(form), is = readPrinting(job, sid);
+// answers: the buttons the user pressed for plan.questions, { id: value }.
+function buildPlan(job, form, chosen = {}, answers = {}) {
+  const v = form.values, fields = [], warnings = [], manual = [], questions = [], sid = sidProcesses(form), kind = kindOf(form), insert = kind === INSERT, is = readPrinting(job, sid, kind);
   // The text often does not count the UV pantones; the SID list has one entry for each.
   if (is.uv && !is.uvPantone && !job.plate) is.uvPantone = Math.max(...(form.product?.rows ?? [form.product?.values]).map(r => (String(r?.ofs_process_csv ?? '').match(/UV Pantone/gi) ?? []).length));
   const { onlySid, onlySheet } = compareProcesses(job.processes, sid);
@@ -632,22 +654,43 @@ function buildPlan(job, form, chosen = {}) {
   if (textGsm && textGsm !== job.gsm) warnings.push(`GSM row says ${job.gsm} but "Processes" says ${textGsm}. Using ${job.gsm}.`);
 
   // Printing. Only "Front Back" has a separate set of plates for the back; "Single Double" and "Gripper Palti" reuse the front set.
-  const printed = readSides(job.processes);
+  const printed = readSides(job.processes, insert);
   // "Single Side" is what the form starts with, so it does not count against a sheet that prints the back.
-  const backInSheet = v.ofs_printing_style === 'Single Side' && colours(printed[1]) > 0 && !/\b(GP|SD)\b/.test(job.processes);
-  const word = /\bGP\b|GRIPPER/i.test(job.processes) ? 'Gripper Palti' : /\bSD\b|SINGLE\s*DOUBLE/i.test(job.processes) ? 'Single Double' : '', named = word && v.ofs_printing_style === 'Single Side';
+  const reuse = /\bGP\b|GRIPPER/i.test(job.processes) ? 'Gripper Palti' : /\bSD\b|SINGLE\s*DOUBLE/i.test(job.processes) ? 'Single Double' : '';
+  // Inserts: SS, FB, SD or GP in the text decides, also against what the form has. [Told 2 Jan 2027]
+  // The sheet can contradict itself. The tool then suggests one of two ways to fill it, and the user answers with one click. [Told 2 Jan 2027]
+  // - GP or SD with two equal sets of plates: on a long run the plates wear out, so the price is doubled but the number of plates stays; or the text is a typing mistake for Front Back.
+  // - Both sides with one set of plates: mostly the one set prints both sides (Single Double); it can also be a typing mistake for Single Side.
+  // All four styles are offered, because both the text and the plates can be wrong.
+  const halves = addends(open(parseFormula(job.f.plate))), pullEach = addends(open(parseFormula(job.f.pulling))).map(countRate), oneColour = insert && !is.uv && !is.pantone && job.plate > 0 && (colours(printed[0]) === 1 || (!colours(printed[0]) && sid.some(x => /^printing single color/i.test(x))));
+  const double = oneColour && !!reuse && !colours(printed[1]) && ((halves.length === 2 && near(halves[0]?.v, halves[1]?.v)) || /^\(?[\d.]+\)?\*\(?2\)?$/.test(job.f.plate.replace(/\s/g, '')));
+  const oneSet = oneColour && !reuse && colours(printed[1]) > 0 && JSON.stringify(printed[0]) === JSON.stringify(printed[1]) && /^\(?[\d.]*\)?$/.test(job.f.plate) && job.plate < (printed[0].cmyk ? 2 * PLATE_SET : 2 * PANTONE_MIN);
+  let picked = null; // the plates and pulling of the way that was chosen
+  if (double || oneSet) {
+    const n = printed[0].cmyk ? 4 : 1, plate = x => ({ plate: x, pantone: 0, pantoneCost: 0, count: n }), known = pullEach.every(Boolean), same = pullEach.length === 2 && known && pullEach[0][0] === pullEach[1][0] && pullEach[0][1] === pullEach[1][1], one = known && pullEach.length === 1 ? pullEach[0] : null;
+    const code = reuse === 'Gripper Palti' ? 'GP' : 'SD', all = same ? [2 * pullEach[0][0], pullEach[0][1]] : one ?? [job.pulling ? 1 : 0, job.pulling], once = reuse || 'Single Double', long = job.actual >= PLATE_LIFE, rs = x => `₹${round(x).toLocaleString('en-IN')}`;
+    const front = { plates: [plate(job.plate)], pulls: [all] }, ways = { 'Single Double': front, 'Single Side': front, 'Gripper Palti': front, 'Front Back': double ? { plates: [plate(job.plate / 2), plate(job.plate / 2)], pulls: same ? pullEach : [[Math.floor(all[0] / 2), all[1]], [Math.ceil(all[0] / 2), all[1]]] } : front };
+    const suggest = oneSet || (long && !same) ? once : 'Front Back', filled = v.ofs_printing_style !== 'Single Side' && num(v.ofs_front_plate_charges) && /* Single Side is what every form starts with, so it proves nothing */ ways[v.ofs_printing_style]?.plates[0].plate === num(v.ofs_front_plate_charges) ? v.ofs_printing_style : '', answer = answers.style || filled, now = answer || suggest;
+    const tell = k => ways[k].plates.map((x, i) => `${ways[k].plates.length > 1 ? (i ? 'back ' : 'front ') : ''}${n} plate${n > 1 ? 's' : ''} ${rs(x.plate)}, pulling ${ways[k].pulls[i][0]} × ${ways[k].pulls[i][1]}`).join('; ');
+    questions.push({ id: 'style', answer, text: double ? `The sheet says ${code}, but it has two equal sets of plates: ${job.f.plate}. ${suggest === once ? `${job.actual.toLocaleString('en-IN')} sheets is a long run, so the price is probably double because the plates wear out.` : `${long ? 'Pulling is also written twice' : `${job.actual.toLocaleString('en-IN')} sheets is a short run`}, so ${code} is probably a typing mistake for FB.`} The total is the same.`
+      : `The sheet says both sides, but ${rs(job.plate)} is only one set of plates. One set that prints both sides is Single Double. The total is the same.`, options: [suggest, ...Object.keys(ways).filter(k => k !== suggest)].map((k, i) => ({ value: k, label: `${{ 'Single Double': 'SD', 'Single Side': 'SS', 'Gripper Palti': 'GP', 'Front Back': 'FB' }[k]} ${k}`, detail: tell(k), suggested: !i })) });
+    picked = { style: now, ...ways[now] }; printed[1] = now === 'Front Back' && double ? { ...printed[0] } : { cmyk: 0, black: 0, pantone: 0 };
+  }
+  const backInSheet = (v.ofs_printing_style === 'Single Side' || (insert && v.ofs_printing_style !== 'Front Back')) && colours(printed[1]) > 0 && !reuse && !oneSet;
+  const word = reuse || (insert && /\bSS\b/i.test(job.processes) && !colours(printed[1]) ? 'Single Side' : ''), named = word && (insert ? v.ofs_printing_style !== word : v.ofs_printing_style === 'Single Side');
   // "5000+5000" with "4*600+4*600": two sets and the same pulls twice are the front and the back, also when the text does not say so.
   const plateSums = addends(open(parseFormula(job.f.plate))), pullSums = addends(open(parseFormula(job.f.pulling))).map(countRate);
-  const twoSets = !word && !is.uv && !is.pantone && !colours(printed[1]) && /^(Single Side|Front Back)$/.test(v.ofs_printing_style ?? '') && plateSums.length === 2 && pullSums.length === 2 && pullSums.every(Boolean) && pullSums[0][0] === pullSums[1][0]
+  const twoSets = (!word || word === 'Single Side') && !is.uv && !is.pantone && !colours(printed[1]) && /^(Single Side|Front Back)$/.test(v.ofs_printing_style ?? '') && plateSums.length === 2 && pullSums.length === 2 && pullSums.every(Boolean) && pullSums[0][0] === pullSums[1][0]
     && plateSums.every(x => x?.v >= PANTONE_MIN) && plateSums.some(x => x.v >= PLATE_SET);
   if (twoSets) { printed[1][plateSums[1].v >= PLATE_SET ? 'cmyk' : 'black'] = 1; if (printed[0].cmyk) printed[0].black = 0; }
   // "(7000+2000*2)+2000" with the same pulls twice: the bracket is the front, the last price the back.
-  const twoGroups = !twoSets && !word && !is.uv && !colours(printed[1]) && /^(Single Side|Front Back)$/.test(v.ofs_printing_style ?? '') && plateSums.length === 2 && plateSums[0]?.op === '(' && open(plateSums[0]).op === '+' && pullSums.length === 2 && pullSums.every(Boolean) && pullSums[0][0] === pullSums[1][0];
+  const twoGroups = !twoSets && (!word || word === 'Single Side') && !is.uv && !colours(printed[1]) && /^(Single Side|Front Back)$/.test(v.ofs_printing_style ?? '') && plateSums.length === 2 && plateSums[0]?.op === '(' && open(plateSums[0]).op === '+' && pullSums.length === 2 && pullSums.every(Boolean) && pullSums[0][0] === pullSums[1][0];
   if (twoGroups) printed[1][is.black ? 'black' : 'pantone'] = 1;
-  const style = backInSheet || twoSets || twoGroups ? 'Front Back' : named ? word : v.ofs_printing_style || (/\bGP\b/.test(job.processes) ? 'Gripper Palti' : /\bSD\b/.test(job.processes) ? 'Single Double'
+  const style = picked ? picked.style : backInSheet || twoSets || twoGroups ? 'Front Back' : named ? word : v.ofs_printing_style || (/\bGP\b/.test(job.processes) ? 'Gripper Palti' : /\bSD\b/.test(job.processes) ? 'Single Double'
     : colours(printed[1]) ? 'Front Back' : 'Single Side');
   const twoSided = style === 'Front Back', F = 'ofs_front_', B = 'ofs_back_';
-  if (twoSets || twoGroups) add('ofs_printing_style', 'Printing Style', style, 'two plate and two pulling amounts: please check');
+  if (picked) add('ofs_printing_style', 'Printing Style', style, questions.at(-1).answer ? 'as you confirmed' : 'suggested: answer the question above');
+  else if (twoSets || twoGroups) add('ofs_printing_style', 'Printing Style', style, 'two plate and two pulling amounts: please check');
   else if (named && !backInSheet) add('ofs_printing_style', 'Printing Style', style, 'from Processes: please check');
   else if (backInSheet) add('ofs_printing_style', 'Printing Style', style, 'the sheet prints the back too: please check');
   else fromInquiry('ofs_printing_style', 'Printing Style', style);
@@ -658,13 +701,13 @@ function buildPlan(job, form, chosen = {}) {
   const cost = x => x.plate + x.pantoneCost, agree = clear && solved && !solved.unsure && clear.every((x, i) => near(cost(x), cost(solved.sides[i])));
   const unclear = !twoSided && is.pantone > 0 && !onlyPantone && addends(open(parseFormula(job.f.plate))).length > 1 && !clear;
   const flat = plateCounts(job, is, twoSided);
-  const plates = twoSets ? printed.map((x, i) => ({ plate: plateSums[i].v, pantone: 0, pantoneCost: 0, count: x.cmyk * 4 + x.black })) : flat ? [flat] : clear && !agree ? clear : solved && !solved.unsure ? solved.sides.map(x => ({ ...x, solved: !clear && (!solved.plain || twoSided) })) : solved || unclear ? null : ( onlyPantone && job.plate ? [{ plate: 0, pantone: is.pantone, pantoneCost: job.plate }] : clear
+  const plates = picked ? picked.plates : twoSets ? printed.map((x, i) => ({ plate: plateSums[i].v, pantone: 0, pantoneCost: 0, count: x.cmyk * 4 + x.black })) : flat ? [flat] : clear && !agree ? clear : solved && !solved.unsure ? solved.sides.map(x => ({ ...x, solved: !clear && (!solved.plain || twoSided) })) : solved || unclear ? null : ( onlyPantone && job.plate ? [{ plate: 0, pantone: is.pantone, pantoneCost: job.plate }] : clear
     ?? (!twoSided && !job.plate && job.pulling ? [{ plate: 0, pantone: 0, pantoneCost: 0, old: true }] : null)
     ?? (!twoSided && job.plate >= is.pantone * PANTONE_PLATE && job.plate ? [{ plate: job.plate - is.pantone * PANTONE_PLATE, pantone: is.pantone, pantoneCost: is.pantone * PANTONE_PLATE, guess: is.pantone > 0 }] : null));
   // "1 P + BLACK BACK SIDE" with both plates read as pantone: one of them is the black one.
   const rear = twoSided && plates?.[1], on = printed[1];
   if (rear && on.black === 1 && on.pantone && !on.cmyk && !rear.plate && rear.pantone === on.pantone + 1) { const one = rear.pantoneCost / rear.pantone; Object.assign(rear, { plate: one, count: 1, pantone: on.pantone, pantoneCost: rear.pantoneCost - one }); }
-  const pulls = splitPulling(job.f.pulling, twoSided, is.pantone > 0) ?? (twoSided ? halvePulling(job.f.pulling, job.actual) ?? pullPerSide(job.f.pulling, printed) : null) ?? (!twoSided ? [[...(job.pulling ? pullGuess(job) : [0, 0]), 'guess']] : null);
+  const pulls = picked?.pulls ?? splitPulling(job.f.pulling, twoSided, is.pantone > 0) ?? (twoSided ? halvePulling(job.f.pulling, job.actual) ?? pullPerSide(job.f.pulling, printed) : null) ?? (!twoSided ? [[...(job.pulling ? pullGuess(job) : [0, 0]), 'guess']] : null);
   // UV printing is charged per square inch. When there is no plate charge its rate is part of the lamination row.
   const uvByArea = is.uv && job.plate > 0 && !job.pulling && !twoSided, uvInLami = is.uv && !uvByArea;
   const uvSplit = uvInLami ? splitUV(job.f.lami, form.surface, is.uvPantone) : null, uvFit = uvSplit && (uvSplit.partial ? uvSplit : fitMinimums(uvSplit.rates, form.surface, uvSplit.uv));
@@ -693,10 +736,10 @@ function buildPlan(job, form, chosen = {}) {
     // (A + (b*C)) + (D + (e*F)): front plate, pantone count * price, then the same for the back
     const n = plates.reduce((t, s) => t + s.pantone, 0);
     if (n !== is.pantone && !plates[0].old) warnings.push(`Plate Charge formula has ${n} pantone plate(s) but "Processes" says ${is.pantone}. Using the formula.`);
-    const single = /^Insert/.test(v.ofs_segment ?? '') && !is.cmyk && !is.pantone && !is.uv && is.black && sid.some(x => /^printing single color/i.test(x)) && !sid.some(x => /cmyk|pantone/i.test(x));
+    const single = insert && !is.cmyk && !is.pantone && !is.uv && is.black && sid.some(x => /^printing single color/i.test(x)) && !sid.some(x => /cmyk|pantone/i.test(x));
     plates.forEach((s, i) => {
       const p = i ? B : F, side = i ? 'Back ' : twoSided ? 'Front ' : '', [count, rate, guess] = pulls?.[i] ?? [0, 0];
-      const sets = !is.pantone && !twoSided ? countRate(parseFormula(job.f.plate))?.[0] ?? 1 : 1; // 5000*2 = two sets
+      const sets = !is.pantone && !twoSided && !(insert && reuse) ? countRate(parseFormula(job.f.plate))?.[0] ?? 1 : 1; // 5000*2 = two sets
       const cheap = s.plate > 0 && s.plate <= 2000 && !is.uv, blackBack = i && printed[1].black && !printed[1].cmyk ? printed[1].black : 0; // a price of 2000 or less is one plate, not a set
       const colours = cheap && (s.count || 4) === 4 ? 1 : s.count || blackBack || (is.cmyk || s.plate >= 5000 ? 4 : 1), how = s.solved ? `worked out from ${job.f.plate || job.plate} and Processes: please check` : s.guess ? 'please check' : 'from the sheet';
       if (s.old) warnings.push('No plate charge in the sheet (old plates?). Check the number of plates.');
@@ -731,7 +774,13 @@ function buildPlan(job, form, chosen = {}) {
 
   // Punching, die, block
   const punching = is.punch || sid.some(x => /punching/i.test(x)) || job.die > 0; // a job with a die is punched, even when Processes does not say so
-  if (job.punching && punching) {
+  const mixed = insert ? punchAndFold(job) : null;
+  if (mixed) {
+    add('ofs_punching_pulling', 'Punching Pulling', mixed.n, 'the punching part of Punching/Folding');
+    add('ofs_punching_cost', 'Punching Cost', mixed.rate, `₹${round(mixed.punch)} of ${job.f.punching}; folding is ₹${round(mixed.fold)}`);
+    const filled = near(num(v.ofs_punching_cost), mixed.rate, 0.01) && num(v.ofs_punching_pulling) === mixed.n;
+    questions.push({ id: 'mixed', answer: answers.mixed || filled, text: `Punching/Folding has both prices added together: ${job.f.punching}.`, options: [{ value: 'yes', label: 'Yes, fill it like this', detail: `Folding ₹${round(mixed.fold).toLocaleString('en-IN')} in the Folding row; Punching ${mixed.n} × ₹${mixed.rate} = ₹${round(mixed.punch).toLocaleString('en-IN')}`, suggested: true }] });
+  } else if (job.punching && punching) {
     const [n, rate] = countRate(parseFormula(job.f.punching)) ?? punchingSplit(job.punching, job.sheets);
     add('ofs_punching_pulling', 'Punching Pulling', n);
     add('ofs_punching_cost', 'Punching Cost', rate);
@@ -758,12 +807,17 @@ function buildPlan(job, form, chosen = {}) {
     if (split.ask || split.foil || v.ofs_foil_block_cost) add('ofs_foil_block_cost', 'Foil Block Cost', split.ask ? '' : split.foil, split.note, !!split.ask);
   }
   add('ofs_packing_and_forwarding', 'Packing (D)', job.pf, 'P&F');
-  const pastes = job.pasting > 0 || sid.some(x => /past|crash\s*lock|pinning/i.test(x));
-  const works = form.other.filter(r => /window|blanket|paper bag|envelope|back to back|screen/i.test(r.process)), kg = job.sheets * job.size[0] * job.size[1] * job.gsm / 1550000;
+  const enveloped = envelopeRow(job, form), screened = screenRow(job, form); // these rows take Pasting and Spot UV, not Other Charges
+  const kg = job.sheets * job.size[0] * job.size[1] * job.gsm / 1550000;
   const factors = f => { const o = [], walk = x => { x = open(x); if (x?.op === '*' || x?.op === '+') { walk(x.a); walk(x.b); } else if (x) o.push(x.v); }; walk(parseFormula(f)); return o; };
   // Transport is weight x rate; other work is pieces x rate or a fixed amount.
-  const load = k => { const v = job[k], f = factors(job.f[k]); if (!v) return -9; if (/[A-Z]+12\b/.test(job.f[k] ?? '') || f.some(x => Math.abs(x - kg) <= kg * 0.12)) return 3; if (f.some(x => job.qty && Math.abs(x - job.qty) <= job.qty * 0.02)) return -3; return 0; };
+  const load = k => { const v = job[k], f = factors(job.f[k]); if (!v) return -9; if (/[A-Z]+12\b/.test(job.f[k] ?? '') || f.some(x => Math.abs(x - kg) <= kg * 0.12)) return 3; if (f.some(x => job.qty && Math.abs(x - job.qty) <= job.qty * 0.02)) return -3;
+    const all = insert ? addends(open(parseFormula(job.f[k]))).map(n => n && pieceTerm(n)) : []; return all.length && all.every(Boolean) && near(all.reduce((t, x) => t + x.qty, 0), job.qty, job.qty * 0.02) ? -3 : 0; }; // "1200*4*0.65"
+  const works = form.other.filter(r => r !== enveloped && r !== screened && (/window|blanket|paper bag|envelope|back to back|screen/i.test(r.process) || (insert && !mixed && job.punching > 0 && sid.some(x => /punching/i.test(x)) && (load('other1') === -3 || load('other2') === -3) && /^folding$/i.test(r.process))));
   // "35000*7": pieces of the products x a small rate is tape, making or another work, not transport.
+  // Inserts: foam pieces, danglers and the like are made by hand. "2.9*26000" beside or without transport is that work, and staff enter it as Manual Pasting.
+  const transportText = /TRANS(?!.*EXTRA)/i.test(job.processes), handmade = insert && !works.length && !job.pasting && (load('other2') === -3 || (load('other1') === -3 && !transportText));
+  const pastes = job.pasting > 0 || handmade || sid.some(x => /past|crash\s*lock|pinning/i.test(x));
   const made = (form.product?.rows ?? [form.product?.values]).map(r => num(r?.ofs_no_of_ups) * job.actual).filter(Boolean), sums = made.length <= 12 ? made.reduce((l, q) => [...l, ...l.map(x => x + q)], [0]).slice(1) : [];
   const byPiece = k => pastes && addends(open(parseFormula(job.f[k]))).every(n => { const c = n && pieceTerm(n); return c && c.rate <= 10 && c.qty >= 1000 && Math.abs(c.qty - kg) > kg * 0.12 && sums.some(q => near(q, c.qty, c.qty * 0.02)); });
   let transport = '', work = ''; // Litho: lithoJob has put them in this order
@@ -834,7 +888,7 @@ function buildPlan(job, form, chosen = {}) {
     if (foilInScodix && !spots.length) place(scodix, job.foil + spotAll, `Foil + ${uvLabel}`);
     else {
       place(foilInScodix ? scodix : foilRows, job.foil, 'Foil Stamping');
-      if (!(scodix.length && spots.length) || foilInScodix) place(scodix.length && !foilInScodix ? scodix : spots, spotAll, uvLabel);
+      if (!(scodix.length && spots.length) || foilInScodix) if (!screened) place(scodix.length && !foilInScodix ? scodix : spots, spotAll, uvLabel);
     }
   }
   for (const r of form.product?.rows ?? [form.product?.values]) {
@@ -843,17 +897,26 @@ function buildPlan(job, form, chosen = {}) {
       warnings.push(`Note: ${r.ofs_product_name || r.name || 'this product'} has both "Foil Stamping" and "Foil Stamping with Emboss" in the sales inquiry.`);
   }
   if (workAmount && works.length === 1) place(works, workAmount, 'Other Charges');
+  if (enveloped) place([enveloped], job.pasting, 'Pasting');
+  if (screened) place([screened], spotAll, uvLabel);
   if (litho) { // the notes in the Excel sheet say which amount belongs to which row
     for (const o of litho.other) { const r = form.other.find(x => x.name === o.name); if (r && !near(num(r.cost), o.value)) other.push({ ...o, now: num(r.cost) }); }
     for (const a of litho.lost) manual.push(`₹${round(a.value)} (${a.note}): the form has no row for it. Enter it where it belongs.`);
   }
-  if (!punching) { const folds = rowsOf(/fold/i); place(folds.length ? folds : rowsOf(/cutting/i), job.punching, 'Folding / Cutting'); }
+  if (mixed) place(rowsOf(/^folding$/i), mixed.fold, 'Folding');
+  else if (!punching && job.punching) {
+    const folds = rowsOf(/fold/i), cuts = rowsOf(/cutting/i);
+    if (insert && !folds.length && !cuts.length) { // no row for the cutting: staff use the punching fields
+      const [n, rate] = countRate(parseFormula(job.f.punching)) ?? [1, job.punching];
+      add('ofs_punching_pulling', 'Punching Pulling', n, 'cutting, the form has no row for it: please check'); add('ofs_punching_cost', 'Punching Cost', rate, 'cutting, the form has no row for it: please check');
+    } else place(folds.length ? folds : cuts, job.punching, 'Folding / Cutting');
+  }
   if (job.coating) warnings.push(`Coating/Drip-off ₹${job.coating} was not in any sample, so it is not filled.`);
   // The product popup. Total Pasting Cost and Total Price are calculated there. Extra work without a row of its own (two-way tape, thread) is part of the pasting price.
-  const extra = tape || (workAmount && !works.length && pastes ? workAmount : 0), pasting = job.pasting + extra;
+  const extra = tape || (workAmount && !works.length && pastes ? workAmount : 0), pasting = (enveloped ? 0 : job.pasting) + extra, byHand = x => x || (handmade || enveloped ? validType('Manual Pasting', form.product?.types) : ''), sale = enveloped ? { ...job, pasting: 0, f: { ...job.f, pasting: '' } } : job;
   if (workAmount && !works.length && !pastes) manual.push(`${work === 'other1' ? 'Other Charges (1)' : 'Other Charges (2)'} ₹${round(workAmount)}: enter it in the row it belongs to.`);
   if (extra) warnings.push(`${work === 'other1' ? 'Other Charges (1)' : 'Other Charges (2)'} ₹${round(extra)} is work by the piece without a row on the form, so it is added to the pasting price. Please check.`);
-  const typeNow = form.product?.values?.ofs_pasting_type || '', type = typeNow || (pasting ? pastingFromProduct(form.product?.values?.ofs_process_csv, form.product?.types) || validType(pastingType(job.processes), form.product?.types) : ''); // an existing type is kept
+  const typeNow = form.product?.values?.ofs_pasting_type || '', type = typeNow || (pasting ? pastingFromProduct(form.product?.values?.ofs_process_csv, form.product?.types) || byHand(validType(pastingType(job.processes), form.product?.types)) : ''); // an existing type is kept
   if (pasting && !type && (form.product?.count ?? 1) === 1) warnings.push('Pasting Type is blank and not clear in the sheet. Choose it in the product popup.');
   const product = { ofs_mis_qty: job.qty, ...(type && { ofs_pasting_type: type }), ...(pasting && job.qty && { ofs_pasting_price: round(pasting / job.qty, 4) }), ...(form.product?.values && { ofs_unit_price_mis: num(form.product.values.ofs_unit_price_mis) }) };
   if (job.ups && form.product?.values && !num(form.product.values.ofs_no_of_ups)) product.ofs_no_of_ups = job.ups;
@@ -863,7 +926,7 @@ function buildPlan(job, form, chosen = {}) {
   const kept = (row, values, cost) => !!row && Object.entries(values).every(([k, x]) => (typeof x === 'string' ? row[k] === x : near(num(row[k]), x, 0.0005))) && (!cost || near(num(row.ofs_total_pasting_cost), cost, TOTAL_TOL));
   let askPasting = null, products = many ? [] : [{ sid: form.product?.name ?? '', label: job.product, values: product, cost: pasting, done: productDone }];
   if (many) {
-    const list = form.product.rows?.length === form.product.count ? splitProducts(job, form.product.rows, form.product.types, extra) : [], cost = x => round((x.price ?? 0) * x.qty);
+    const list = form.product.rows?.length === form.product.count ? splitProducts(sale, handmade ? form.product.rows.map(r => ({ ...r, ofs_pasting_type: r.ofs_pasting_type || byHand(pastingFromProduct(r.ofs_process_csv, form.product.types)) })) : form.product.rows, form.product.types, extra) : [], cost = x => round((x.price ?? 0) * x.qty);
     const pieces = extra ? addends(open(parseFormula(job.f[work]))).map(pieceTerm).filter(Boolean).map(t => t.qty) : [], pasted = list.reduce((t, x) => t + (x.price === 0 ? 0 : x.qty), 0);
     const clear = list.length > 0 && !(extra && (list.some(x => x.price === 0) || pieces.some(q => !near(q, pasted, pasted * 0.02)))) && // which products the extra work is for is then not known
       list.every(x => x.qty && (!pasting || x.price === 0 || (x.price !== null && x.type))) && Math.abs(list.reduce((t, x) => t + cost(x), 0) - pasting) <= Math.max(1, pasting * 0.004);
@@ -882,7 +945,7 @@ function buildPlan(job, form, chosen = {}) {
       products = lines.map((x, i) => { const values = { ofs_mis_qty: x.qty, ...(x.price && { ofs_pasting_type: x.type, ofs_pasting_price: x.price }), ofs_unit_price_mis: num(now[i].ofs_unit_price_mis) }, sum = round(num(x.price) * x.qty); return { sid: x.sid, label: x.label, values, cost: sum, done: x.price !== null && kept(now[i], values, sum) }; });
     } else manual.push(`BSS did not give the ${form.product.count} products of this form. Enter MIS Qty, Pasting Type and Pasting Price in each product popup yourself. Pasting must add up to ₹${pasting}.`);
   }
-  return { askPasting, blockInSpot: inSpot, gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
+  return { askPasting, questions, blockInSpot: inSpot, gsmFar, asked, blockAsk: !!split?.ask, fields, rows, other, warnings, manual, product: many ? null : product, productDone, products, many, uvInLami, platePrinting: !uvInLami && !uvByArea };
 }
 
 // Without a formula: the plate charge covers the first 1000 sheets, so pulling is charged on the rest.
@@ -892,12 +955,17 @@ function pullGuess(job) {
 }
 
 // Problems that must be fixed in the review list before filling. get(field) returns the reviewed value.
+// "Envelope Making" is a row of its own in BSS; the sheet has its price under Pasting. Screen printing has its price under Spot UV.
+const envelopeRow = (job, form) => (kindOf(form) === INSERT && job.pasting > 0 ? form.other.find(r => /^envelope making$/i.test(r.process)) : undefined);
+const screenRow = (job, form) => (kindOf(form) === INSERT && job.spot > 0 && !form.other.some(r => /foil|spot|scodix|cold seal/i.test(r.process)) ? form.other.find(r => /^screen printing$/i.test(r.process)) : undefined);
+
 function validate(job, plan, get, rowValue = r => r.value) {
   const errors = [], sum = (...f) => f.reduce((t, x) => t + num(get(x)), 0);
   const segment = get('ofs_segment');
   if (segment === LITHO && !job.litho) errors.push('This is a Litho job: choose its Excel sheet above.');
   else if (segment && !SEGMENTS.includes(segment) && segment !== LITHO) errors.push(`"${segment}" quotations are costed on a different part of the form. Filling is not supported yet.`);
   if (plan.gsmFar && !near(num(get('ofs_gsm_micron')), job.gsm, 0.01)) errors.push(`GSM ${job.gsm} is more than ${GSM_TOL}% from the ${plan.asked} sales asked for. Tick GSM to confirm it.`);
+  if (plan.questions?.some(q => !q.answer)) errors.push('Press one of the buttons in the yellow question box above.');
   if (plan.askPasting?.guessed) errors.push('Check the pasting prices in the yellow box above, then press "Prices are right" there.');
   else if (plan.askPasting?.lines.some(x => x.price === null || !x.qty || (x.price > 0 && !x.type))) errors.push('Enter the quantity, type and pasting price of every product in the yellow box above (price 0 when it is not pasted).');
   if (plan.uvInLami && job.lamiRate) {
@@ -919,11 +987,12 @@ function validate(job, plan, get, rowValue = r => r.value) {
 // Sheet amount against what the form calculated.
 function compareTotals(job, form) {
   const v = form.values, s = (rows, re) => rows.filter(r => !re || re.test(r.process)).reduce((t, r) => t + num(r.total), 0);
-  const printing = num(v.ofs_front_printing_total_cost) + num(v.ofs_back_printing_total_cost), uvInLami = readPrinting(job, sidProcesses(form)).uv && !(job.plate > 0 && !job.pulling);
-  const UV = /foil|spot|scodix|cold seal/i, CUT = /fold|cutting/i, uvForm = s(form.other, UV);
+  const printing = num(v.ofs_front_printing_total_cost) + num(v.ofs_back_printing_total_cost), uvInLami = readPrinting(job, sidProcesses(form), kindOf(form)).uv && !(job.plate > 0 && !job.pulling);
+  const punched = kindOf(form) === INSERT && job.punching > 0 && near(num(v.ofs_total_punching_cost), job.punching), moved = num(envelopeRow(job, form)?.total) ? job.pasting : 0; // folding beside punching is from Other Charges
+  const UV = screenRow(job, form) ? /foil|spot|scodix|cold seal|^screen printing$/i : /foil|spot|scodix|cold seal/i, CUT = punched ? /$^/ : /fold|cutting/i, uvForm = s(form.other, UV);
   const block = num(v.ofs_emboss_cost) + num(v.ofs_foil_block_cost), rest = job.litho ? 0 : job.block - block, inUv = rest > 1 && (!block || near(uvForm, job.foil + job.spot + rest)) ? rest : 0; // a block price, or one of two, can be in the Spot UV row
-  const pasted = (form.product?.rows ?? [form.product?.values]).reduce((t, r) => t + num(r?.ofs_total_pasting_cost), 0), worked = num(v.ofs_packing_and_forwarding) + num(v.ofs_forwarding) + (job.litho ? 0 : s(form.other.filter(r => !UV.test(r.process) && !CUT.test(r.process)))), more = pasted - job.pasting;
-  const extra = more > 1 && near(worked + more, job.pf + job.other1 + job.other2, TOTAL_TOL) ? more : [job.other1, job.other2].find(x => x && near(more, x, TOTAL_TOL)) ?? 0; // extra work (tape, making) can be in the pasting price
+  const pasted = (form.product?.rows ?? [form.product?.values]).reduce((t, r) => t + num(r?.ofs_total_pasting_cost), 0), worked = num(v.ofs_packing_and_forwarding) + num(v.ofs_forwarding) + (job.litho ? 0 : s(form.other.filter(r => !UV.test(r.process) && !CUT.test(r.process)))), more = pasted - job.pasting + moved;
+  const extra = more > 1 && near(worked - moved + more, job.pf + job.other1 + job.other2, TOTAL_TOL) ? more : [job.other1, job.other2].find(x => x && near(more, x, TOTAL_TOL)) ?? 0; // extra work (tape, making) can be in the pasting price
   const totals = [
     job.litho ? ['Litho layers + conversion', job.litho.cost, s((form.layers ?? []).filter(l => !l.merged)) + num(v.ofs_total_conversion_cost)] : ['Paper (with other paper charges)', job.paperTotal + job.paperOther, num(v.ofs_total_paper_cost)],
     ...(uvInLami ? [['Printing + lamination (UV rate is in the lamination cell)', job.plate + job.pulling + job.lamiTotal, printing + s(form.surface)]]
@@ -932,8 +1001,8 @@ function compareTotals(job, form) {
       : [[inUv ? 'Foil + Spot UV + Block' : 'Foil + Spot UV', job.foil + job.spot + inUv, uvForm], ['Punching / Folding / Cutting', job.punching, num(v.ofs_total_punching_cost) + s(form.other, CUT)]]),
     ['Die', job.die, num(v.ofs_die_cost)],
     ...(inUv && !block ? [] : [['Emboss / Block', job.block - inUv, block]]),
-    ['Packing + Forwarding + other work', job.pf + job.other1 + job.other2 - extra, worked],
-    ['Pasting', job.pasting + extra, pasted],
+    ['Packing + Forwarding + other work', job.pf + job.other1 + job.other2 - extra + moved, worked],
+    ['Pasting', job.pasting - moved + extra, pasted],
     ['Total Cost (includes pasting)', job.total, num(v.ofs_total_cost)],
   ].map(([label, sheet, onForm]) => ({ label, sheet: round(sheet), form: round(onForm), ok: near(sheet, onForm), note: '' }));
   const paste = totals.at(-2), lithoRounding = job.litho?.rounded ?? 0, rounding = pastingRounding(paste.sheet, paste.form) + lithoRounding; if (pastingRounding(paste.sheet, paste.form)) paste.ok = true;
@@ -975,4 +1044,4 @@ function checkTotal(job, form) {
 const sameValue = (a, b) => (String(a ?? '').trim() === String(b ?? '').trim())
   || (num(a) === num(b) && !/[a-z]/i.test(`${a ?? ''}${b ?? ''}`));
 
-if (typeof module !== 'undefined') module.exports = { compareProcesses, splitBlock, blockRequired, unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue, num, round, near, quoteKey, addends, open, sidProcesses, countRate };
+if (typeof module !== 'undefined') module.exports = { kindOf, compareProcesses, splitBlock, blockRequired, unitPrices, validType, pastingFromProduct, splitProducts, checkTotal, pastingType, findQuotation, readSides, solvePlates, halvePulling, splitUV, fitMinimums, jobsFor, finalJob, chooseStandard, parseTSV, parseFormula, splitPlates, splitPulling, dieFromFormula, readJobs, standardSize, punchingSplit, buildPlan, validate, compareTotals, sameValue, num, round, near, quoteKey, addends, open, sidProcesses, countRate };

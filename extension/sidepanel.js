@@ -1,16 +1,16 @@
 const $ = id => document.getElementById(id);
 const HOSTS = ['testpressofs.dbf.ooo', 'bss.ambamultiprint.com']; // a link to any other site is never opened
-// Two extensions from one source: AMP_MC for Mono Carton (and Insert), AMP_LITHO for Litho Laminated Carton. The manifest says which one this is.
+// Two extensions from one source: AMP_MC for Mono Carton and Insert, AMP_LITHO for Litho Laminated Carton. The manifest says which one this is.
 const MANIFEST = chrome.runtime?.getManifest?.() ?? {}, TOOL = MANIFEST.name ?? '', ORIGINS = MANIFEST.optional_host_permissions ?? [];
 $('tool').textContent = document.title = TOOL || 'AMP costing'; $('folderBox').hidden = TOOL === 'AMP_MC';
 function rightTool() {
   const litho = form.values.ofs_segment === LITHO, name = form.name;
-  if ((TOOL === 'AMP_MC' && litho) || (TOOL === 'AMP_LITHO' && !litho)) { form = null; throw new Error(`${name} is a ${litho ? 'Litho' : 'Mono Carton or other'} job. Please use the ${litho ? 'AMP_LITHO' : 'AMP_MC'} extension for it.`); }
+  if ((TOOL === 'AMP_MC' && litho) || (TOOL === 'AMP_LITHO' && !litho)) { form = null; throw new Error(`${name} is a ${litho ? 'Litho' : 'Mono Carton or Insert'} job. Please use the ${litho ? 'AMP_LITHO' : 'AMP_MC'} extension for it.`); }
 }
 const FILLABLE = ['Pending', 'Layout Set', 'Sent to MIS', 'Sent to MIS for Revision'];
 let jobs = [], job, form, plan, tabId, picked = false; // picked: the user chose the column for the next form
 let sheets = [], sheet = null; // Litho: the sheets that hold this quotation, and the one in use
-let chosen = {}; // pasting prices typed in the panel, by SID
+let chosen = {}, answers = {}; // pasting prices typed in the panel, by SID; buttons pressed for plan.questions
 let confirmed = false, skipped = []; // confirmed: the warning about unsaved values was shown
 const log = []; // messages shown, for the debug report
 
@@ -180,10 +180,10 @@ async function openJob(j, others = []) {
 
 $('file').addEventListener('change', () => { const f = $('file').files[0]; if (f) load(async () => readXlsx(await f.arrayBuffer())); });
 $('job').addEventListener('change', () => { reset(); picked = $('job').value !== ''; if (form && $('job').value !== '') review(jobs[$('job').value]); });
-function review(j, keepSkipped = false) { job = j; confirmed = false; if (!keepSkipped) { skipped = []; started = false; chosen = {}; } lastSaves = null; filled = checked = false; 
+function review(j, keepSkipped = false) { job = j; confirmed = false; if (!keepSkipped) { skipped = []; started = false; chosen = {}; answers = {}; } lastSaves = null; filled = checked = false; 
   if (form.values.ofs_segment === LITHO) job = sheet ? lithoJob(sheet, j.column ?? j, form) : j;
   if (job.litho) job.column = j.column ?? j; // the column of the Google sheet, to start again from
-  plan = buildPlan(job, form, chosen); plan.layers = []; if (job.litho) Object.assign(plan, planLayers(job, form.layers ?? [])); show(); }
+  plan = buildPlan(job, form, chosen, answers); plan.layers = []; if (job.litho) Object.assign(plan, planLayers(job, form.layers ?? [])); show(); }
 
 $('read').addEventListener('click', guard(async () => {
   reset(); say('Reading…');
@@ -228,7 +228,17 @@ function show() {
   $('mismatch').hidden = right; $('sure').checked = false;
   if (!right) $('notes').prepend(box(`Column ${job.quotation} (${job.product}) is not linked to ${form.name}. Is this the right quotation?`, 'bad'));
   $('review').hidden = false;
-  showPasting(); check(); totals();
+  showPasting(); showQuestions(); check(); totals();
+}
+
+// The sheet contradicts itself: the tool says what it suggests, the user presses one button. Nothing has to be typed.
+function showQuestions() {
+  const list = plan.questions ?? []; $('questions').hidden = !list.length; $('questions').className = `box ${list.every(q => q.answer) ? 'match' : 'warn'}`;
+  $('questions').replaceChildren(...list.map(q => el('div', {}, el('strong', { textContent: q.text }), ...q.options.flatMap((o, i) => {
+    const on = q.answer === o.value || (q.answer === true && o.suggested), b = el('button', { type: 'button', disabled: working, textContent: `${on ? '✓ ' : ''}${o.label}${o.suggested && q.options.length > 1 ? ' (suggested)' : ''}` });
+    b.addEventListener('click', () => { if (working) return; answers[q.id] = o.value; log.push(`${new Date().toISOString()} ${q.id}: ${o.value}`); const went = started; keepEdits(() => review(job, true), true); started = went; check(); });
+    return o.detail === q.options[i + 1]?.detail ? [b] : [b, el('small', { textContent: o.detail })]; // one line for buttons that fill the same amounts
+  }), ...(q.answer ? [] : [el('small', { textContent: 'If this is not right, correct the sheet and press Open form again.' })]))));
 }
 
 // One line per product when the sheet does not say which price belongs to which: the user types here, not in the popups.
@@ -240,7 +250,7 @@ function showPasting() {
   const paint = () => { note.textContent = plan.askPasting.note; right.hidden = !plan.askPasting.guessed; $('pasting').className = `box ${plan.askPasting.ok ? 'match' : 'warn'}`; };
   const change = (sid, key, value) => { chosen[sid] = { ...chosen[sid], [key]: value }; again(); };
   const again = () => {
-    const next = buildPlan(job, form, chosen); plan.products = next.products; plan.askPasting = next.askPasting;
+    const next = buildPlan(job, form, chosen, answers); plan.products = next.products; plan.askPasting = next.askPasting;
     next.askPasting.lines.forEach((x, i) => { if (prices[i] !== document.activeElement) prices[i].value = x.price ?? ''; });
     paint(); check();
   };
@@ -290,11 +300,15 @@ async function reread(mine, wait) {
   const [again] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: readForm }).catch(() => []);
   if (!sameJob(mine)) return false;
   if (again?.result?.name !== form.name) { say('The quotation page did not answer. Wait until it is loaded, then press Continue.', 'bad'); return false; }
-  // What the user typed or ticked in the list is kept.
+  form = again.result; keepEdits(() => review(mine, true)); return true;
+}
+// Builds the list again and puts back what the user typed or ticked in it. A field whose proposal changed gets the new one.
+function keepEdits(build, changed = false) {
+  const was = new Map([...plan.fields, ...plan.rows].map(r => [r.table ? `${r.table}/${r.name}` : r.field, String(r.value)]));
   const key = r => (r.table ? `${r.table}/${r.name}` : r.field), edits = new Map([...plan.fields, ...plan.rows].filter(r => r.input.value !== String(r.value) || r.touched).map(r => [key(r), [r.input.value, r.tick.checked]]));
-  form = again.result; review(mine, true);
-  for (const r of [...plan.fields, ...plan.rows]) if (edits.has(key(r)) && !r.tick.disabled) { [r.input.value, r.tick.checked] = edits.get(key(r)); r.touched = true; }
-  check(); return true;
+  build();
+  for (const r of [...plan.fields, ...plan.rows]) if (edits.has(key(r)) && !r.tick.disabled && !(changed && was.get(key(r)) !== String(r.value))) { [r.input.value, r.tick.checked] = edits.get(key(r)); r.touched = true; }
+  check();
 }
 
 // While the second press is awaited: if the user saves the form meanwhile, the warning goes away.
@@ -465,7 +479,7 @@ async function watchSave(mine) {
 }
 
 // Sent by itself after every run, see report.js. It never stops or slows the filling.
-const reportNow = (extra = {}) => ({ quotation: job?.quotation ?? $('qn').value, sq: form?.name, ...extra, version: chrome.runtime?.getManifest?.().version, time: new Date().toISOString(), log, job, form, chosen, skipped, filled, saveAttempts: lastSaves, products: plan?.products, other: plan?.other,
+const reportNow = (extra = {}) => ({ quotation: job?.quotation ?? $('qn').value, sq: form?.name, ...extra, tool: TOOL, sheets: sheets.map(s => ({ file: s.file, name: s.name, qty: s.qty, quoted: s.quoted, dates: s.dates, used: s === sheet })), version: chrome.runtime?.getManifest?.().version, time: new Date().toISOString(), log, job, form, chosen, skipped, filled, saveAttempts: lastSaves, products: plan?.products, other: plan?.other,
     review: plan && [...plan.fields, ...plan.rows].map(r => ({ field: r.table ? `${r.table}/${r.label}` : r.field, now: r.now, proposed: r.value, reviewed: r.input?.value, fill: r.tick?.checked, note: r.note })),
     warnings: plan?.warnings, manual: plan?.manual, errors: plan && validate(job, plan, reviewed, reviewedRow), totals: plan && compareTotals(job, form), checkpoint: plan && checkTotal(job, form) });
 async function report(extra) {
