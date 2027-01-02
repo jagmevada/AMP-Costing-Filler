@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AMP_MC",
-  "version": "0.24.0",
+  "version": "0.24.1",
   "description": "AMP Costing Filler for Mono Carton and Insert. Fills the MIS costing of an Offset Sales Quotation from the BSS costing sheet. Saves only when the total matches.",
   "minimum_chrome_version": "123",
   "permissions": ["sidePanel", "scripting", "storage"],

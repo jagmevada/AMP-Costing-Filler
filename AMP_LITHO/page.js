@@ -212,11 +212,11 @@ async function listFolder(id) {
   const plain = t => t.replace(/&(?:#x([\da-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi, (_, h, d, n) => (n ? { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[n.toLowerCase()] : String.fromCodePoint(h ? parseInt(h, 16) : +d)));
   const read = async x => {
     const res = await fetch('/embeddedfolderview?id=' + encodeURIComponent(x), { cache: 'no-store' }); if (!res.ok) throw new Error(res.status);
-    return (await res.text()).split(/\bid="entry-/).slice(1).map(p => ({ id: /^[\w-]+/.exec(p)?.[0] ?? '', name: plain(/class="flip-entry-title"[^>]*>([^<]*)</.exec(p)?.[1] ?? ''), folder: /href="[^"]*\/folders\//.test(p) }));
+    return (await res.text()).split(/\bid="entry-/).slice(1).map(p => ({ id: /^[\w-]+/.exec(p)?.[0] ?? '', name: plain(/class="flip-entry-title"[^>]*>([^<]*)</.exec(p)?.[1] ?? ''), folder: /href="[^"]*\/folders\//.test(p), excel: /\/type\/application\/vnd\.[\w.-]*(?:spreadsheet|ms-excel)/i.test(p) })); // the icon tells the real type
   };
+  const walk = async (x, deep) => { const list = await read(x), sub = deep ? await Promise.all(list.filter(e => e.folder).slice(0, 30).map(e => walk(e.id, deep - 1).catch(() => []))) : []; return [...list, ...sub.flat()]; };
   try {
-    const top = await read(id), inner = await Promise.all(top.filter(e => e.folder).slice(0, 30).map(e => read(e.id).catch(() => [])));
-    const files = [...top, ...inner.flat()].filter(e => !e.folder && /\.xls[xm]$/i.test(e.name) && !e.name.startsWith('~$')).map(({ id, name }) => ({ id, name }));
+    const files = (await walk(id, 2)).filter(e => !e.folder && (e.excel || /\.xls[xm]?\s*$/i.test(e.name)) && !/^~\$|\.tmp\s*$/i.test(e.name)).map(({ id, name }) => ({ id, name })); // some names have no ".xlsx" at the end
     return files.length ? { files } : { error: 'No Excel files were found in the Litho folder on Google Drive. Check the folder link in Settings.' };
   } catch { return { error: 'The Litho folder on Google Drive could not be read. Check the folder link in Settings, and that this Google account may open it.' }; }
 }
